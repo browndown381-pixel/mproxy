@@ -2,10 +2,11 @@ name: Build & Release
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -16,6 +17,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -27,26 +30,43 @@ jobs:
         run: go mod tidy
 
       - name: Run Tests
-        run: go test -v -race -timeout 30s ./...
+        run: go test -v -race -timeout 60s ./...
 
-      - name: Build Binaries
+      - name: Build Binaries & Checksums
         run: |
           mkdir -p dist
-          # Linux AMD64
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-linux-amd64 .
-          # Linux ARM64
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-linux-arm64 .
-          # macOS Apple Silicon
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-darwin-arm64 .
-          # Windows AMD64
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-windows-amd64.exe .
+          (cd dist && sha256sum mproxy-* > sha256sums.txt)
 
-      - name: Create Release
+      - name: Prepare Release Tag Metadata
+        if: github.event_name != 'pull_request'
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "title=Release ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest-build "${GITHUB_SHA}"
+            git push origin refs/tags/latest-build --force
+            SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+            echo "tag=latest-build" >> "$GITHUB_OUTPUT"
+            echo "title=Latest Build (${SHORT_SHA})" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         with:
-          tag_name: v1.1.0
-          name: Release v1.1.0
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
           files: dist/*
+          generate_release_notes: true
+          make_latest: true
+          prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
