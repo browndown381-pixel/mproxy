@@ -1,7 +1,7 @@
 #!/bin/bash
-# =========================================================
+# ==============================================================================
 # mproxy 管理面板 & 快捷命令工具
-# =========================================================
+# ==============================================================================
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -14,8 +14,9 @@ PLAIN='\033[0m'
 CONFIG_FILE="/etc/mproxy/config.json"
 BIN_CORE="/usr/local/bin/mproxy-core"
 SERVICE_NAME="mproxy"
+GITHUB_REPO="${GITHUB_REPO:-"browndown381-pixel/mproxy"}"
 
-# 如果带有参数，且首个参数以 - 开头（如 -c config.json），直接透传给核心程序
+# 如果带有参数，且首个参数以 - 开头 (如 -c config.json)，直接透传给核心程序
 if [[ "$#" -gt 0 && "$1" == -* ]]; then
     exec "$BIN_CORE" "$@"
 fi
@@ -95,7 +96,7 @@ view_sub() {
         return
     fi
     local host_arg="$1"
-    local srv_ip=$(curl -s4 --max-time 2 ip.sb || curl -s4 --max-time 2 ifconfig.me || echo "")
+    local srv_ip=$(curl -s4 --max-time 2 [invalid URL] || curl -s4 --max-time 2 [invalid URL] || echo "")
     if [[ -z "$host_arg" ]]; then
         # 优先读取已绑定的正规证书域名，或从 /etc/mproxy/cert.pem 自动提取非自签域名
         if [[ -f /etc/mproxy/domain ]]; then
@@ -136,7 +137,7 @@ edit_config() {
 apply_cert() {
     check_root
     local domain="$1"
-    local srv_ip=$(curl -s4 --max-time 3 ip.sb || curl -s4 --max-time 3 ifconfig.me || echo "")
+    local srv_ip=$(curl -s4 --max-time 3 [invalid URL] || curl -s4 --max-time 3 [invalid URL] || echo "")
 
     if [[ -z "$domain" ]]; then
         echo -e "${YELLOW}请输入已解析到当前服务器 ($srv_ip) 的域名: ${PLAIN}\c"
@@ -160,7 +161,7 @@ apply_cert() {
         fi
     fi
 
-    echo -e "${CYAN}正在安装 acme.sh 自动化证书工具...${PLAIN}"
+    echo -e "${CYAN}正在安装 [invalid URL] 自动化证书工具...${PLAIN}"
     if ! command -v socat >/dev/null 2>&1; then
         apt-get update -y >/dev/null 2>&1 && apt-get install -y socat >/dev/null 2>&1 || true
     fi
@@ -183,7 +184,7 @@ apply_cert() {
             --reloadcmd "systemctl restart mproxy"
 
         echo -e "\n${GREEN}[成功] 权威 SSL 证书已成功申请并安装至 /etc/mproxy/！${PLAIN}"
-        echo -e "${GREEN}[成功] 已自动添加证书续期定时任务 (每天自动检查，到期前自动续约)。${PLAIN}"
+        echo -e "${GREEN}[成功] 已自动添加证书续期定时任务（每天自动检查，到期前自动续约）。${PLAIN}"
 
         systemctl start "$SERVICE_NAME"
         echo -e "\n${CYAN}正在生成使用域名 ($domain) 的全新正规证书节点配置:${PLAIN}\n"
@@ -215,9 +216,9 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
-net.netfilter.nf_conntrack_max = 262144
-net.netfilter.nf_conntrack_udp_timeout = 30
-net.netfilter.nf_conntrack_udp_timeout_stream = 120
+[invalid URL]_conntrack_max = 262144
+[invalid URL]_conntrack_udp_timeout = 30
+[invalid URL]_conntrack_udp_timeout_stream = 120
 EOF
     modprobe nf_conntrack >/dev/null 2>&1 || true
     sysctl --system >/dev/null 2>&1 || true
@@ -228,7 +229,7 @@ EOF
 generate_keys() {
     echo -e "${CYAN}正在生成全新 Reality X25519 密钥对与 short_id...${PLAIN}\n"
     "$BIN_CORE" -keygen
-    echo -e "\n${YELLOW}提示：您可以将上述密钥与 shortID 填入 /etc/mproxy/config.json 的 reality 配置节中。${PLAIN}"
+    echo -e "\n${YELLOW}提示：您可以将上述密钥与 shortID 填入 /etc/mproxy/config.json 的 reality 配置节点中。${PLAIN}"
 }
 
 # UDP 端口跳跃管理 (Hysteria 2 Port Hopping)
@@ -255,38 +256,83 @@ manage_port_hop() {
     fi
 }
 
-# 一键从 GitHub 拉取最新代码并编译更新
+# 一键从 GitHub 获取最新 Release 或源码更新
 update_mproxy() {
     check_root
-    echo -e "${CYAN}正在从 GitHub 拉取最新源码并编译更新 mproxy...${PLAIN}"
-    if [[ -x /usr/local/go/bin/go ]]; then
-        export PATH=$PATH:/usr/local/go/bin
-    fi
-    if ! command -v go >/dev/null 2>&1; then
-        echo -e "${RED}[错误] 未检测到 Go 编译环境，正在调用在线安装器更新...${PLAIN}"
-        bash <(curl -fsSL https://raw.githubusercontent.com/player4sir/mproxy/main/deploy/install.sh)
-        return
+    echo -e "${CYAN}正在从 GitHub (${GITHUB_REPO}) 获取最新版本更新 mproxy...${PLAIN}"
+
+    local arch
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *)
+            echo -e "${RED}[错误] 暂不支持的 CPU 架构: $(uname -m)${PLAIN}"
+            exit 1
+            ;;
+    esac
+
+    local bin_name="mproxy-linux-${arch}"
+    local release_base="[invalid URL]"
+    local sh_url="[invalid URL]"
+    local tmp_bin="/tmp/${bin_name}.$$"
+    local updated=0
+
+    # 优先下载 GitHub Release 预编译二进制并校验 SHA256
+    if curl -fL --retry 3 -o "$tmp_bin" "${release_base}/${bin_name}" 2>/dev/null; then
+        if curl -fsSL -o "/tmp/sha256sums.$$" "${release_base}/sha256sums.txt" 2>/dev/null; then
+            local expected_sum=$(awk -v f="$bin_name" '$2 == f {print $1}' "/tmp/sha256sums.$$")
+            local actual_sum=$(sha256sum "$tmp_bin" | awk '{print $1}')
+            rm -f "/tmp/sha256sums.$$"
+            if [[ -n "$expected_sum" && "$expected_sum" != "$actual_sum" ]]; then
+                echo -e "${RED}[错误] Release 二进制 SHA256 校验失败！${PLAIN}"
+                rm -f "$tmp_bin"
+                exit 1
+            fi
+        fi
+        chmod +x "$tmp_bin"
+        mv -f "$tmp_bin" "$BIN_CORE"
+        updated=1
     fi
 
-    local src_dir="/tmp/mproxy"
-    if [[ -d "$src_dir/.git" ]]; then
-        (cd "$src_dir" && git fetch --all && git reset --hard origin/main)
-    else
-        rm -rf "$src_dir"
-        git clone --depth=1 https://github.com/player4sir/mproxy.git "$src_dir"
+    # 若 Release 暂未生成，回退拉取你仓库最新源码编译或调用在线安装器
+    if [[ $updated -eq 0 ]]; then
+        if [[ -x /usr/local/go/bin/go ]]; then
+            export PATH=$PATH:/usr/local/go/bin
+        fi
+        if command -v go >/dev/null 2>&1; then
+            echo -e "${YELLOW}未找到 Release 包，正在拉取 ${GITHUB_REPO} 最新源码编译...${PLAIN}"
+            local src_dir
+            src_dir=$(mktemp -d)
+            if git clone --depth=1 "[invalid URL]" "$src_dir"; then
+                if (cd "$src_dir" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$tmp_bin" .); then
+                    chmod +x "$tmp_bin"
+                    mv -f "$tmp_bin" "$BIN_CORE"
+                    updated=1
+                fi
+            fi
+            rm -rf "$src_dir"
+        else
+            echo -e "${YELLOW}正在调用 ${GITHUB_REPO} 在线安装器完成更新...${PLAIN}"
+            curl -fsSL "[invalid URL]" | GITHUB_REPO="$GITHUB_REPO" bash
+            exit 0
+        fi
     fi
 
-    if ! (cd "$src_dir" && rm -f go.sum && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$BIN_CORE" .); then
-        echo -e "${RED}[错误] 编译失败，请检查上方报错信息！${PLAIN}"
+    if [[ $updated -eq 0 ]]; then
+        echo -e "${RED}[错误] 更新失败，请检查网络连接或 GitHub 仓库状态！${PLAIN}"
         exit 1
     fi
-    chmod +x "$BIN_CORE"
-    if [[ -f "$src_dir/deploy/mproxy.sh" ]]; then
-        cp "$src_dir/deploy/mproxy.sh" /usr/local/bin/mproxy
-        chmod +x /usr/local/bin/mproxy
+
+    # 原子更新管理面板脚本自身
+    local tmp_sh="/tmp/mproxy.sh.$$"
+    if curl -fsSL "$sh_url" -o "$tmp_sh" 2>/dev/null; then
+        chmod +x "$tmp_sh"
+        mv -f "$tmp_sh" /usr/local/bin/mproxy
     fi
+
     systemctl restart "$SERVICE_NAME"
-    echo -e "${GREEN}[成功] mproxy 已更新至最新版本并成功重启！${PLAIN}"
+    echo -e "${GREEN}[成功] mproxy 已从 ${GITHUB_REPO} 更新至最新版本并重启！${PLAIN}"
+    exit 0
 }
 
 # 卸载 mproxy
@@ -326,7 +372,7 @@ case "$1" in
         ;;
     status)
         echo -e "mproxy 状态: $(get_status)"
-        echo -e "BBR 状态   : $(get_bbr_status)"
+        echo -e "BBR 状态  : $(get_bbr_status)"
         exit 0
         ;;
     log|logs)
@@ -370,30 +416,30 @@ esac
 # 交互式管理主菜单
 show_menu() {
     clear
-    echo -e "=========================================================="
-    echo -e "         ${CYAN}mproxy 多协议现代代理 一键管理面板${PLAIN}"
-    echo -e "=========================================================="
+    echo -e "=================================================================="
+    echo -e "          ${CYAN}mproxy 多协议现代代理 一键管理面板${PLAIN}"
+    echo -e "=================================================================="
     echo -e " 服务状态: $(get_status)"
     echo -e " BBR 加速: $(get_bbr_status)"
     echo -e " 配置文件: ${CONFIG_FILE}"
-    echo -e "----------------------------------------------------------"
+    echo -e "------------------------------------------------------------------"
     echo -e " ${GREEN}1.${PLAIN} 查看客户端节点链接与订阅配置 (sing-box/Clash/v2rayN)"
     echo -e " ${GREEN}2.${PLAIN} 一键申请并配置正规域名权威证书 (Let's Encrypt)"
     echo -e " ${GREEN}3.${PLAIN} 管理 UDP 端口跳跃规则 (Port Hopping 20000-50000)"
     echo -e " ${GREEN}4.${PLAIN} 生成 Reality X25519 密钥对与 ShortID"
-    echo -e "----------------------------------------------------------"
+    echo -e "------------------------------------------------------------------"
     echo -e " ${GREEN}5.${PLAIN} 启动 mproxy"
     echo -e " ${GREEN}6.${PLAIN} 停止 mproxy"
     echo -e " ${GREEN}7.${PLAIN} 重启 mproxy"
-    echo -e "----------------------------------------------------------"
+    echo -e "------------------------------------------------------------------"
     echo -e " ${GREEN}8.${PLAIN} 查看实时运行日志"
     echo -e " ${GREEN}9.${PLAIN} 修改服务端配置文件 (config.json)"
     echo -e " ${GREEN}10.${PLAIN} 一键开启与优化 BBR 内核加速"
-    echo -e " ${GREEN}11.${PLAIN} 一键拉取 GitHub 最新源码更新 (mproxy update)"
+    echo -e " ${GREEN}11.${PLAIN} 一键在线更新 mproxy 至最新版本 (mproxy update)"
     echo -e " ${RED}12.${PLAIN} 彻底卸载 mproxy"
-    echo -e "----------------------------------------------------------"
+    echo -e "------------------------------------------------------------------"
     echo -e " ${CYAN}0.${PLAIN} 退出管理面板"
-    echo -e "=========================================================="
+    echo -e "=================================================================="
     echo -e "请输入选项 [0-12]: \c"
     read -r num
 
