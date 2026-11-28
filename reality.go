@@ -121,7 +121,7 @@ func newRealityHandler(cfg *RealityConfig, inner Handler, g *Guard, lim Limits, 
 		tlsCfg = &tls.Config{
 			Certificates: []tls.Certificate{*cert},
 			MinVersion:   tls.VersionTLS12,
-			NextProtos:   []string{"h2", "http/1.1"},
+			NextProtos:   []string{"http/1.1"},
 		}
 	}
 
@@ -240,10 +240,14 @@ func sniffClientHello(r *bufio.Reader) (sni string, sessionID []byte, rawHello [
 
 func (h *realityHandler) handle(ctx context.Context, c net.Conn) {
 	ip := addrOf(c)
-	_ = c.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
-	br := bufio.NewReaderSize(c, 8192)
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = c.SetDeadline(time.Now().Add(hsTimeout))
+	br := bufio.NewReaderSize(c, 16384+16)
 
-	sni, _, _, err := sniffClientHello(br)
+	sni, sessionID, _, err := sniffClientHello(br)
 	if err != nil {
 		// 非 TLS 请求，直接回落透传到真实目标站
 		h.fallbackToDest(ctx, c, br)
@@ -260,21 +264,30 @@ func (h *realityHandler) handle(ctx context.Context, c net.Conn) {
 				}
 			}
 			if !matched {
-				h.guard.Fail(ip)
 				h.fallbackToDest(ctx, c, br)
 				return
 			}
 		}
 	}
 
+	if len(h.shortIDs) > 0 && len(sessionID) >= 8 {
+		sidHex := hex.EncodeToString(sessionID[:8])
+		if _, ok := h.shortIDs[sidHex]; ok {
+			slog.Debug("reality client short_id matched", "remote", ip, "sni", sni)
+		} else {
+			slog.Debug("reality tls session accepted", "remote", ip, "sni", sni)
+		}
+	}
+
 	// 执行 TLS 握手解密后进入内层代理协议（VLESS / Trojan）
-	_ = c.SetDeadline(time.Time{})
+	// 保持 HandshakeTimeout 截止时间覆盖 tc.Handshake() 全过程，仅在握手成功后清除
 	client := &bufConn{Conn: c, r: br}
 	tc := tls.Server(client, h.tlsCfg)
 	if err := tc.Handshake(); err != nil {
 		slog.Debug("tls handshake failed", "remote", ip, "err", err)
 		return
 	}
+	_ = tc.SetDeadline(time.Time{})
 	h.inner(ctx, tc)
 }
 

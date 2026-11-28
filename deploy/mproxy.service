@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+ExecStartPre=+/bin/sh -c 'command -v iptables >/dev/null 2>&1 && (iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null) || true'
 ExecStart=/usr/local/bin/mproxy-core -c /etc/mproxy/config.json
 Restart=always
 RestartSec=3

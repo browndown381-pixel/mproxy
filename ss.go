@@ -263,6 +263,7 @@ func (h *ssHandler) ServeUDP(ctx context.Context, ln *net.UDPConn) {
 	buf := *bp
 
 	keyLen := len(h.key)
+	var backoff time.Duration
 
 	for {
 		select {
@@ -273,11 +274,22 @@ func (h *ssHandler) ServeUDP(ctx context.Context, ln *net.UDPConn) {
 
 		n, clientAddr, err := ln.ReadFromUDP(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
+			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff *= 2; backoff > 200*time.Millisecond {
+				backoff = 200 * time.Millisecond
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
 			}
 			continue
 		}
+		backoff = 0
 		clientIP := netIPToAddr(clientAddr.IP)
 		if !h.guard.Acquire(clientIP) {
 			continue

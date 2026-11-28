@@ -350,17 +350,29 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 			sb.WriteString(fmt.Sprintf("[Hysteria 2 端口跳跃节点 (20000-50000)]\n%s\n\n", hopLink))
 			rawLinks = append(rawLinks, hopLink)
 
-			clashProxies = append(clashProxies, map[string]any{
-				"name":             fmt.Sprintf("Hy2-Node-%d", i+1),
-				"type":             "hysteria2",
-				"server":           directHost,
-				"port":             port,
-				"ports":            "20000-50000",
-				"password":         pw,
-				"sni":              sni,
-				"alpn":             []string{"h3"},
-				"skip-cert-verify": !trusted,
-			})
+			clashProxies = append(clashProxies,
+				map[string]any{
+					"name":             fmt.Sprintf("Hy2-Node-%d", i+1),
+					"type":             "hysteria2",
+					"server":           directHost,
+					"port":             port,
+					"password":         pw,
+					"sni":              sni,
+					"alpn":             []string{"h3"},
+					"skip-cert-verify": !trusted,
+				},
+				map[string]any{
+					"name":             fmt.Sprintf("Hy2-PortHop-%d", i+1),
+					"type":             "hysteria2",
+					"server":           directHost,
+					"port":             port,
+					"ports":            "20000-50000",
+					"password":         pw,
+					"sni":              sni,
+					"alpn":             []string{"h3"},
+					"skip-cert-verify": !trusted,
+				},
+			)
 
 			singboxOutbounds = append(singboxOutbounds, map[string]any{
 				"type":        "hysteria2",

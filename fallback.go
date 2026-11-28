@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -49,6 +50,59 @@ const embeddedHTML = `<!DOCTYPE html>
 </body>
 </html>`
 
+const maxProxyProtoV1Len = 108
+
+var errInvalidProxyProto = errors.New("invalid proxy protocol v1 header")
+
+// proxyProtoConn 延迟在首次 Read 时剥离可能存在的 PROXY protocol v1 头，
+// 避免空闲或慢速 TCP 连接在 Accept() 中同步无超时阻塞整个内置 HTTP 服务器。
+type proxyProtoConn struct {
+	net.Conn
+	once    sync.Once
+	r       *bufio.Reader
+	initErr error
+}
+
+func (c *proxyProtoConn) Read(p []byte) (int, error) {
+	c.once.Do(func() {
+		c.r = bufio.NewReaderSize(c.Conn, 256)
+		head, err := c.r.Peek(6)
+		if err != nil {
+			if len(head) == 0 {
+				c.initErr = err
+			}
+			return
+		}
+		if string(head) == "PROXY " {
+			foundNL := false
+			for i := 0; i < maxProxyProtoV1Len; i++ {
+				b, err := c.r.ReadByte()
+				if err != nil {
+					c.initErr = err
+					return
+				}
+				if b == '\n' {
+					foundNL = true
+					break
+				}
+			}
+			if !foundNL {
+				c.initErr = errInvalidProxyProto
+				return
+			}
+		}
+	})
+	if c.initErr != nil {
+		return 0, c.initErr
+	}
+	return c.r.Read(p)
+}
+
+func (c *proxyProtoConn) CloseWrite() error {
+	closeWrite(c.Conn)
+	return nil
+}
+
 // proxyProtocolListener 包装 net.Listener，用于透明剥离回落站点的 PROXY protocol v1 头
 type proxyProtocolListener struct {
 	net.Listener
@@ -59,13 +113,7 @@ func (l *proxyProtocolListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 预读并剥离可能存在的 PROXY protocol v1 头: "PROXY TCP4/TCP6 ...\r\n"
-	br := bufio.NewReader(c)
-	head, _ := br.Peek(6)
-	if string(head) == "PROXY " {
-		_, _ = br.ReadString('\n')
-	}
-	return &bufConn{Conn: c, r: br}, nil
+	return &proxyProtoConn{Conn: c}, nil
 }
 
 // StartEmbeddedFallback 启动内置开箱即用的轻量级反探测伪装站点
