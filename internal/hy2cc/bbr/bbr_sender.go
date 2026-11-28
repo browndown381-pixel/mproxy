@@ -369,12 +369,13 @@ func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 
 // SetMaxDatagramSize implements the SendAlgorithm interface.
 func (b *bbrSender) SetMaxDatagramSize(s congestion.ByteCount) {
-	if s < b.maxDatagramSize {
-		panic(fmt.Sprintf("congestion BUG: decreased max datagram size from %d to %d", b.maxDatagramSize, s))
+	if s <= 0 {
+		return
 	}
 	cwndIsMinCwnd := b.congestionWindow == b.minCongestionWindow
 	b.maxDatagramSize = s
-	if cwndIsMinCwnd {
+	b.minCongestionWindow = 4 * s
+	if cwndIsMinCwnd || b.congestionWindow < b.minCongestionWindow {
 		b.congestionWindow = b.minCongestionWindow
 	}
 	b.pacer.SetMaxDatagramSize(s)
@@ -495,13 +496,15 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
 	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
 	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	var leastUnacked congestion.PacketNumber
-	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-	} else {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
+	if len(ackedPackets) != 0 || len(lostPackets) != 0 {
+		var leastUnacked congestion.PacketNumber
+		if len(ackedPackets) != 0 {
+			leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
+		} else if len(lostPackets) != 0 {
+			leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
+		}
+		b.sampler.RemoveObsoletePackets(leastUnacked)
 	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
 
 	if isRoundStart {
 		b.numLossEventsInRound = 0
@@ -568,6 +571,9 @@ func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {
 func (b *bbrSender) getMinRtt() time.Duration {
 	if b.minRtt != 0 {
 		return b.minRtt
+	}
+	if b.rttStats == nil {
+		return 100 * time.Millisecond
 	}
 	// min_rtt could be available if the handshake packet gets neutered then
 	// gets acknowledged. This could only happen for QUIC crypto where we do not
@@ -840,7 +846,7 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 
 	// Pace at the rate of initial_window / RTT as soon as RTT measurements are
 	// available.
-	if b.pacingRate == 0 && b.rttStats.MinRTT() != 0 {
+	if b.pacingRate == 0 && b.rttStats != nil && b.rttStats.MinRTT() != 0 {
 		b.pacingRate = BandwidthFromDelta(b.initialCongestionWindow, b.rttStats.MinRTT())
 		return
 	}
@@ -855,7 +861,7 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 				// We are fairly sure overshoot happens if 1) there is at least one
 				// non app-limited bw sample or 2) half of IW gets lost. Slow pacing
 				// rate.
-				b.pacingRate = max(targetRate, BandwidthFromDelta(b.cwndToCalculateMinPacingRate, b.rttStats.MinRTT()))
+				b.pacingRate = max(targetRate, BandwidthFromDelta(b.cwndToCalculateMinPacingRate, b.getMinRtt()))
 				b.bytesLostWhileDetectingOvershooting = 0
 				b.detectOvershooting = false
 			}

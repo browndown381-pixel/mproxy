@@ -135,14 +135,27 @@ func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *
 	h := newHy2Handler(lc, out, g, lim, udpMgr)
 
 	go func() {
+		var delay time.Duration
 		for {
 			sess, err := ln.Accept(ctx)
 			if err != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, quic.ErrServerClosed) {
 					return
+				}
+				if delay == 0 {
+					delay = 5 * time.Millisecond
+				} else if delay *= 2; delay > time.Second {
+					delay = time.Second
+				}
+				slog.Warn("hy2 accept error", "addr", lc.Listen, "err", err, "retry_in", delay)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
 				}
 				continue
 			}
+			delay = 0
 
 			udpAddr, ok := sess.RemoteAddr().(*net.UDPAddr)
 			if !ok {
@@ -277,13 +290,9 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	h.guard.AuthSuccess(clientIP)
 	_ = authStream.SetDeadline(time.Time{})
 
-	// 注入官方 Hysteria 2 拥塞控制引擎：客户端指定下行带宽时启用 Brutal 恒定速率抗丢包，未指定时启用 BBR 拥塞控制（取代标准 quic-go 在跨境丢包链路上降窗失速的 Reno/CUBIC）
+	// 注入官方 Hysteria 2 拥塞控制引擎：仅当服务端显式配置 down_mbps > 0 且客户端指定接收带宽 > 0 时启用 Brutal，默认配置下始终使用 BBR 防止客户端单方面打爆网卡
 	clientRx, _ := strconv.ParseUint(hdrs["hysteria-cc-rx"], 10, 64)
-	actualTx := clientRx
-	if h.maxTx > 0 && actualTx > h.maxTx {
-		actualTx = h.maxTx
-	}
-	if actualTx > 0 {
+	if actualTx := selectHy2BrutalTx(h.maxTx, clientRx); actualTx > 0 {
 		hy2cc.UseBrutal(sess, actualTx)
 	} else {
 		hy2cc.UseBBR(sess)
@@ -309,6 +318,14 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 		}
 		go h.handleTCPStream(sessCtx, sess, stream)
 	}
+}
+
+// selectHy2BrutalTx 仅当服务端显式配置了 maxTx (down_mbps > 0) 且客户端声明了 clientRx > 0 时返回实际 Brutal 发送速率，否则返回 0 表示启用 BBR
+func selectHy2BrutalTx(maxTx, clientRx uint64) uint64 {
+	if maxTx > 0 && clientRx > 0 {
+		return min(clientRx, maxTx)
+	}
+	return 0
 }
 
 // buildHy2AuthResponseFrame 构造官方 Hysteria 2 认证成功 HTTP/3 HEADERS 帧 (:status=233, hysteria-udp, hysteria-cc-rx)
@@ -519,24 +536,16 @@ func encodeHy2UDPFrames(sessID uint32, pktID uint16, addr string, payload []byte
 }
 
 func (h *hy2Handler) handleDatagrams(ctx context.Context, sess quic.Connection) {
+	if h.udpMgr == nil {
+		return
+	}
 	connSeq := udpSeq.Add(1)
+	prefix := fmt.Sprintf("hy2:%d:", connSeq)
+	defer h.udpMgr.RemoveByPrefix(prefix)
+
 	var pktSeq atomic.Uint32
 	var maxDgramSize atomic.Int32
 	maxDgramSize.Store(1120)
-
-	var keysMu sync.Mutex
-	activeKeys := make(map[string]struct{})
-	defer func() {
-		keysMu.Lock()
-		keys := make([]string, 0, len(activeKeys))
-		for k := range activeKeys {
-			keys = append(keys, k)
-		}
-		keysMu.Unlock()
-		for _, k := range keys {
-			h.udpMgr.RemoveSession(k)
-		}
-	}()
 
 	defrag := make(map[hy2DefragKey]*hy2DefragItem)
 
@@ -625,10 +634,6 @@ func (h *hy2Handler) handleDatagrams(ctx context.Context, sess quic.Connection) 
 		}
 
 		clientKey := fmt.Sprintf("hy2:%d:%d", connSeq, sessID)
-		keysMu.Lock()
-		activeKeys[clientKey] = struct{}{}
-		keysMu.Unlock()
-
 		sID := sessID
 		_ = h.udpMgr.SendPacket(clientKey, host, port, payload, func(respHost string, respPort int, respPayload []byte) error {
 			return sendToClient(sID, respHost, respPort, respPayload)

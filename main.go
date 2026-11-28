@@ -78,7 +78,11 @@ func run(ctx context.Context, cfg *Config) error {
 	}
 	guard := NewGuard(cfg.Limits)
 	defer guard.Close()
-	udpMgr := NewUDPManager(out, cfg.Limits.IdleTimeout.Duration)
+	udpTimeout := cfg.Limits.IdleTimeout.Duration
+	if udpTimeout > 60*time.Second {
+		udpTimeout = 60 * time.Second
+	}
+	udpMgr := NewUDPManager(out, udpTimeout)
 	defer udpMgr.Close()
 
 	// 收集外部 listener 占用的端口，严禁回落服务与核心监听器端口冲突导致 bind 失败
