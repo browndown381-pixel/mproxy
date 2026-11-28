@@ -688,6 +688,9 @@ func relay(a, b net.Conn, idle time.Duration) {
 					lastActive.Store(time.Now().UnixNano())
 					ctr.Add(int64(nw))
 				}
+				if werr == nil && idle > 0 && !aborted.Load() {
+					_ = dst.SetWriteDeadline(time.Time{})
+				}
 				if werr != nil {
 					err = werr
 					break
@@ -727,6 +730,9 @@ func relay(a, b net.Conn, idle time.Duration) {
 			}
 		}
 		if err == nil {
+			if !aborted.Load() {
+				_ = dst.SetWriteDeadline(time.Now().Add(closeGrace))
+			}
 			closeWrite(dst)
 		}
 		done <- err

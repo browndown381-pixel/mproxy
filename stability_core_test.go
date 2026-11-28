@@ -530,3 +530,128 @@ func TestOutboundInvalidateDNSOnDialFailureAndCacheCap(t *testing.T) {
 		t.Fatalf("dnsCache exceeded cap %d: got %d", maxDNSCacheEntries, finalLen)
 	}
 }
+
+type closeWriteProbeConn struct {
+	*net.TCPConn
+	wmu           sync.Mutex
+	closeWriteErr error
+}
+
+func (c *closeWriteProbeConn) Write(p []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.TCPConn.Write(p)
+}
+
+func (c *closeWriteProbeConn) SidebandWrite(p []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	_, err := c.TCPConn.Write(p)
+	return err
+}
+
+func (c *closeWriteProbeConn) CloseWrite() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if _, err := c.TCPConn.Write([]byte("CLOSE_NOTIFY")); err != nil {
+		c.closeWriteErr = err
+		return err
+	}
+	err := c.TCPConn.CloseWrite()
+	if err != nil {
+		c.closeWriteErr = err
+	}
+	return err
+}
+
+func (c *closeWriteProbeConn) CloseWriteErr() error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.closeWriteErr
+}
+
+// 6. Regression test: after one dst write with short idle (150ms), keeping the opposite direction
+// active for >400ms clears dst's WriteDeadline so sideband writes (e.g. WS Ping/Pong) and final
+// CloseWrite (e.g. TLS close_notify / WS Close) do NOT fail with stale i/o timeout.
+func TestRelayClearsWriteDeadlineAfterWrite(t *testing.T) {
+	clientSide, proxyClientRaw := tcpPair(t)
+	proxyUpSide, serverSide := tcpPair(t)
+
+	probeDst := &closeWriteProbeConn{TCPConn: proxyClientRaw}
+	idle := 150 * time.Millisecond
+
+	relayDone := make(chan struct{})
+	go func() {
+		relay(probeDst, proxyUpSide, idle)
+		close(relayDone)
+	}()
+
+	// Drain upstream bytes sent by clientSide to keep client->server direction flowing.
+	upDrainDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(io.Discard, serverSide)
+		upDrainDone <- err
+	}()
+
+	// 1) Trigger a single write onto probeDst (server -> client), arming and then clearing WriteDeadline.
+	initMsg := []byte("initial-down")
+	if _, err := serverSide.Write(initMsg); err != nil {
+		t.Fatalf("server initial write failed: %v", err)
+	}
+	gotInit := make([]byte, len(initMsg))
+	_ = clientSide.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(clientSide, gotInit); err != nil || !bytes.Equal(gotInit, initMsg) {
+		t.Fatalf("client initial read failed: got %q, err=%v", gotInit, err)
+	}
+
+	// 2) Keep opposite direction (client -> server) active for ~420ms (> 2.5x idle) while server sends 0 bytes.
+	// Around 330ms (> 2x idle since probeDst's only relay write), verify a direct write on probeDst does NOT hit i/o timeout.
+	upChunk := []byte("keepalive-up")
+	sidebandChecked := false
+	start := time.Now()
+	for time.Since(start) < 420*time.Millisecond {
+		if _, err := clientSide.Write(upChunk); err != nil {
+			t.Fatalf("client upstream write failed at %v: %v", time.Since(start), err)
+		}
+		if !sidebandChecked && time.Since(start) >= 320*time.Millisecond {
+			if err := probeDst.SidebandWrite([]byte("PING")); err != nil {
+				t.Fatalf("dst sideband write failed with stale WriteDeadline after %v: %v", time.Since(start), err)
+			}
+			sidebandChecked = true
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sidebandChecked {
+		t.Fatal("sideband write check did not run")
+	}
+
+	// 3) Server half-closes cleanly -> relay calls closeWrite(probeDst) with fresh closeGrace WriteDeadline.
+	if err := serverSide.CloseWrite(); err != nil {
+		t.Fatalf("server CloseWrite failed: %v", err)
+	}
+
+	_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	rest, err := io.ReadAll(clientSide)
+	if err != nil {
+		t.Fatalf("client ReadAll for PING + CLOSE_NOTIFY failed: %v", err)
+	}
+	if string(rest) != "PINGCLOSE_NOTIFY" {
+		t.Fatalf("unexpected downstream bytes: got %q, want %q", string(rest), "PINGCLOSE_NOTIFY")
+	}
+	if cwErr := probeDst.CloseWriteErr(); cwErr != nil {
+		t.Fatalf("dst CloseWrite failed with error: %v", cwErr)
+	}
+
+	_ = clientSide.CloseWrite()
+	if derr := <-upDrainDone; derr != nil {
+		t.Fatalf("server upstream drain error: %v", derr)
+	}
+	_ = clientSide.Close()
+	_ = serverSide.Close()
+
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not exit cleanly")
+	}
+}
