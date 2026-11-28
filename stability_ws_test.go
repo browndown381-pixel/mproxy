@@ -478,3 +478,93 @@ func TestWSExtractRealClientIPSpoofProtection(t *testing.T) {
 		t.Fatalf("from untrusted public IP 8.8.8.8: expected nil, got %v", gotSpoof)
 	}
 }
+
+// 6. 回归测试：即使外层预先设置了已过期的 WriteDeadline，Pong 回复、pingLoop 保活帧与 CloseWrite 仍能正常写出且清理过期超时
+func TestWSControlFrameSurvivedExpiredWriteDeadline(t *testing.T) {
+	rawClient, clientBR, serverWS := dialUpgradedWSPair(t, nil)
+	_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// (a) 模拟外层遗留已过期的 WriteDeadline，验证收到客户端 Ping 后 Pong 控制帧正常写出且不报 i/o timeout
+	if err := serverWS.Conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+
+	pingPayload := []byte("stale-deadline-pong")
+	pingFrame := buildMaskedWSFrame(0x09, pingPayload, [4]byte{0x21, 0x43, 0x65, 0x87})
+	dataPayload := []byte("after-stale-deadline")
+	dataFrame := buildMaskedWSFrame(0x02, dataPayload, [4]byte{0x10, 0x20, 0x30, 0x40})
+	if _, err := rawClient.Write(append(pingFrame, dataFrame...)); err != nil {
+		t.Fatalf("client write failed: %v", err)
+	}
+
+	buf := make([]byte, 64)
+	n, err := serverWS.Read(buf)
+	if err != nil {
+		t.Fatalf("serverWS.Read failed: %v", err)
+	}
+	if !bytes.Equal(buf[:n], dataPayload) {
+		t.Fatalf("got %q, want %q", buf[:n], dataPayload)
+	}
+
+	op, gotPong, err := readServerWSFrame(clientBR)
+	if err != nil {
+		t.Fatalf("expected pong despite prior expired WriteDeadline, got err: %v", err)
+	}
+	if op != 0x0A || !bytes.Equal(gotPong, pingPayload) {
+		t.Fatalf("expected pong (0x0A, %q), got (0x%02x, %q)", pingPayload, op, gotPong)
+	}
+
+	// 验证 writeControlFrame 成功后已清除过期 WriteDeadline，后续普通数据帧写出同样正常
+	if _, err := serverWS.Write([]byte("downstream-ok")); err != nil {
+		t.Fatalf("serverWS.Write after control frame failed: %v", err)
+	}
+	op, gotData, err := readServerWSFrame(clientBR)
+	if err != nil || op != 0x02 || string(gotData) != "downstream-ok" {
+		t.Fatalf("expected downstream binary frame, got op=0x%02x data=%q err=%v", op, gotData, err)
+	}
+
+	// (b) 模拟后台 pingLoop 触发前底层连接带有已过期的 WriteDeadline，验证服务端 Ping 保活帧正常写出且协程不退出
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	_ = c1.SetWriteDeadline(time.Now().Add(-time.Second))
+
+	wc := &wsConn{
+		Conn:     c1,
+		r:        bufio.NewReader(c1),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	wc.lastActive.Store(time.Now().Add(-30 * time.Second).UnixNano())
+	go wc.runPingLoop(15*time.Millisecond, 10*time.Millisecond)
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	srvOp, srvPayload, err := readServerWSFrame(c2)
+	if err != nil {
+		t.Fatalf("expected pingLoop control frame despite expired WriteDeadline, got err: %v", err)
+	}
+	if srvOp != 0x09 || len(srvPayload) != 0 {
+		t.Fatalf("expected empty ping (0x09), got op=0x%02x len=%d", srvOp, len(srvPayload))
+	}
+
+	// 再次注入过期 WriteDeadline，验证 CloseWrite 同样能成功发出 0x08 Close 帧
+	_ = c1.SetWriteDeadline(time.Now().Add(-time.Second))
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- wc.CloseWrite()
+	}()
+	closeOp, _, err := readServerWSFrame(c2)
+	if err != nil || closeOp != 0x08 {
+		t.Fatalf("expected Close frame (0x08) on CloseWrite despite expired WriteDeadline, got op=0x%02x err=%v", closeOp, err)
+	}
+	if cwErr := <-errCh; cwErr != nil {
+		t.Fatalf("CloseWrite returned err: %v", cwErr)
+	}
+
+	_ = wc.Close()
+	select {
+	case <-wc.pingDone:
+	case <-time.After(time.Second):
+		t.Fatalf("pingLoop did not stop on Close()")
+	}
+}

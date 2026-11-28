@@ -395,7 +395,11 @@ func (c *wsConn) writeControlFrame(opcode byte, data []byte) error {
 	frame[0] = 0x80 | (opcode & 0x0F)
 	frame[1] = byte(len(data) & 0x7F)
 	n := copy(frame[2:], data)
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err := c.Conn.Write(frame[:2+n])
+	if err == nil {
+		_ = c.Conn.SetWriteDeadline(time.Time{})
+	}
 	return err
 }
 
