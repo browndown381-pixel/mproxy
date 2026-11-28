@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
-# ====================================================================
+#!/bin/bash
+# ==============================================================================
 # mproxy 全自动一键部署与初始化脚本
 # 支持本地执行与 GitHub 远程一键安装:
-# bash <(curl -fsSL https://raw.githubusercontent.com/player4sir/mproxy/main/deploy/install.sh)
-# ====================================================================
+# curl -fsSL https://raw.githubusercontent.com/browndown381-pixel/mproxy/main/deploy/install.sh | sudo bash
+# ==============================================================================
 
 set -e
 
@@ -13,11 +13,11 @@ YELLOW='\033[0;33m'
 CYAN='\033[0;36m'
 PLAIN='\033[0m'
 
-GITHUB_REPO="${GITHUB_REPO:-"player4sir/mproxy"}"
+GITHUB_REPO="${GITHUB_REPO:-"browndown381-pixel/mproxy"}"
 
-echo -e "=========================================================="
-echo -e "         ${CYAN}mproxy 现代多协议代理 全自动一键部署${PLAIN}"
-echo -e "=========================================================="
+echo -e "=================================================================="
+echo -e "        ${CYAN}mproxy 现代多协议代理 全自动一键部署${PLAIN}"
+echo -e "=================================================================="
 
 # 1. 检查 root 权限
 if [[ $EUID -ne 0 ]]; then
@@ -41,90 +41,133 @@ case "$ARCH" in
 esac
 echo -e "${GREEN}[1/7]${PLAIN} 检测到 CPU 架构: ${CYAN}${BIN_ARCH}${PLAIN}"
 
-# 3. 安装依赖工具 (curl, openssl, tar)
+# 3. 安装依赖工具 (curl, ca-certificates, openssl, tar, iptables, git)
 echo -e "${GREEN}[2/7]${PLAIN} 检查并安装基础依赖工具..."
 if command -v apt-get >/dev/null 2>&1; then
     apt-get update -y >/dev/null 2>&1 || true
-    apt-get install -y curl openssl tar systemd >/dev/null 2>&1 || true
+    apt-get install -y curl ca-certificates openssl tar iptables git systemd >/dev/null 2>&1 || true
 elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl openssl tar systemd >/dev/null 2>&1 || true
+    dnf install -y curl ca-certificates openssl tar iptables git systemd >/dev/null 2>&1 || true
 elif command -v yum >/dev/null 2>&1; then
-    yum install -y curl openssl tar systemd >/dev/null 2>&1 || true
+    yum install -y curl ca-certificates openssl tar iptables git systemd >/dev/null 2>&1 || true
 fi
 
 # 4. 定位与安装核心二进制
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
-PROJECT_ROOT="$(dirname "$SCRIPT_DIR" 2>/dev/null || echo "")"
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+    PROJECT_ROOT="$(dirname "$SCRIPT_DIR" 2>/dev/null || echo "")"
+else
+    SCRIPT_DIR=""
+    PROJECT_ROOT=""
+fi
 
 echo -e "${GREEN}[3/7]${PLAIN} 部署 mproxy 核心二进制..."
 
-COMPILED=0
+INSTALLED=0
+BIN_NAME="mproxy-linux-${BIN_ARCH}"
+TMP_BIN="/tmp/${BIN_NAME}.$$"
 
-# 如果系统没有 go，自动安装官方 Go 1.22
-if ! command -v go >/dev/null 2>&1 && [[ ! -x /usr/local/go/bin/go ]]; then
-    echo -e "${CYAN}正在配置 Go 编译环境以确保构建最新版核心...${PLAIN}"
-    GO_TAR="go1.22.8.linux-${BIN_ARCH}.tar.gz"
-    if curl -fsSL -o "/tmp/${GO_TAR}" "https://go.dev/dl/${GO_TAR}" 2>/dev/null; then
-        rm -rf /usr/local/go && tar -C /usr/local -xzf "/tmp/${GO_TAR}"
-        rm -f "/tmp/${GO_TAR}"
-        export PATH=$PATH:/usr/local/go/bin
-    elif command -v apt-get >/dev/null 2>&1; then
-        apt-get install -y golang git >/dev/null 2>&1 || true
-    fi
-fi
 if [[ -x /usr/local/go/bin/go ]]; then
     export PATH=$PATH:/usr/local/go/bin
 fi
 
-# 1. 优先策略：如果本地当前目录有源码，直接本地编译最新版本
-if command -v go >/dev/null 2>&1 && [[ -f "$PROJECT_ROOT/main.go" ]]; then
-    echo -e "${CYAN}检测到本地源码，正在整理依赖并编译最新版本...${PLAIN}"
-    (cd "$PROJECT_ROOT" && rm -f go.sum && go mod tidy && go build -trimpath -ldflags="-s -w" -o /usr/local/bin/mproxy-core .)
-    chmod +x /usr/local/bin/mproxy-core
-    COMPILED=1
+# 策略 1：若显式指定 BUILD_FROM_SOURCE=1 且本地目录有源码，优先本地编译
+if [[ "${BUILD_FROM_SOURCE:-0}" == "1" ]] && command -v go >/dev/null 2>&1 && [[ -n "$PROJECT_ROOT" && -f "$PROJECT_ROOT/main.go" ]]; then
+    echo -e "${CYAN}检测到 BUILD_FROM_SOURCE=1，正在本地编译最新源码...${PLAIN}"
+    (cd "$PROJECT_ROOT" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" .)
+    chmod +x "$TMP_BIN"
+    mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+    INSTALLED=1
 fi
 
-# 2. 如果是远程一键执行且有 Go，从 GitHub 拉取最新代码直接编译（保证绝对是最新 commit！）
-if [[ $COMPILED -eq 0 ]] && command -v go >/dev/null 2>&1; then
-    echo -e "${CYAN}正在从 GitHub (${GITHUB_REPO}) 拉取最新代码并进行本地编译...${PLAIN}"
-    TMP_SRC=$(mktemp -d)
-    if git clone --depth=1 "https://github.com/${GITHUB_REPO}.git" "$TMP_SRC" 2>/dev/null; then
-        (cd "$TMP_SRC" && rm -f go.sum && go mod tidy && go build -trimpath -ldflags="-s -w" -o /usr/local/bin/mproxy-core .)
-        chmod +x /usr/local/bin/mproxy-core
-        rm -rf "$TMP_SRC"
-        COMPILED=1
+# 策略 2：默认优先从 GitHub Releases 下载预编译二进制并校验 SHA256
+if [[ $INSTALLED -eq 0 ]]; then
+    RELEASE_BASE="[invalid URL]"
+    echo -e "${CYAN}正在从 GitHub Release (${GITHUB_REPO}) 获取预编译程序...${PLAIN}"
+    if curl -fL --retry 3 -o "$TMP_BIN" "${RELEASE_BASE}/${BIN_NAME}" 2>/dev/null; then
+        if curl -fsSL -o "/tmp/sha256sums.$$" "${RELEASE_BASE}/sha256sums.txt" 2>/dev/null; then
+            EXPECTED_SUM=$(awk -v f="$BIN_NAME" '$2 == f {print $1}' "/tmp/sha256sums.$$")
+            ACTUAL_SUM=$(sha256sum "$TMP_BIN" | awk '{print $1}')
+            rm -f "/tmp/sha256sums.$$"
+            if [[ -n "$EXPECTED_SUM" && "$EXPECTED_SUM" != "$ACTUAL_SUM" ]]; then
+                echo -e "${RED}[错误]${PLAIN} Release 二进制 SHA256 校验失败！"
+                rm -f "$TMP_BIN"
+                exit 1
+            fi
+        fi
+        chmod +x "$TMP_BIN"
+        mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+        INSTALLED=1
     fi
 fi
 
-# 3. 如果编译未能完成，降级到下载预编译版本
-if [[ $COMPILED -eq 0 ]]; then
-    RELEASE_BIN_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/mproxy-linux-${BIN_ARCH}"
-    RAW_BIN_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/mproxy-linux-${BIN_ARCH}"
-    echo -e "${CYAN}正在从 GitHub 获取预编译程序...${PLAIN}"
-    if curl -fsSL -o /usr/local/bin/mproxy-core "$RELEASE_BIN_URL" 2>/dev/null; then
-        chmod +x /usr/local/bin/mproxy-core
-    elif curl -fsSL -o /usr/local/bin/mproxy-core "$RAW_BIN_URL" 2>/dev/null; then
-        chmod +x /usr/local/bin/mproxy-core
+# 策略 3：回退使用本地仓库 dist/ 或 GitHub main 分支 dist/ 预编译二进制
+if [[ $INSTALLED -eq 0 ]]; then
+    if [[ -n "$PROJECT_ROOT" && -f "$PROJECT_ROOT/dist/${BIN_NAME}" ]]; then
+        echo -e "${CYAN}使用本地仓库 dist/${BIN_NAME} 预编译二进制...${PLAIN}"
+        cp -f "$PROJECT_ROOT/dist/${BIN_NAME}" "$TMP_BIN"
+        chmod +x "$TMP_BIN"
+        mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+        INSTALLED=1
+    elif curl -fL --retry 2 -o "$TMP_BIN" "[invalid URL]" 2>/dev/null; then
+        echo -e "${CYAN}使用远程分支 dist/${BIN_NAME} 预编译二进制...${PLAIN}"
+        chmod +x "$TMP_BIN"
+        mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+        INSTALLED=1
+    fi
+fi
+
+# 策略 4：终极兜底——自动配置 Go 1.22 并拉取源码现场编译
+if [[ $INSTALLED -eq 0 ]]; then
+    echo -e "${YELLOW}未找到可用预编译包，正在配置 Go 环境从源码编译...${PLAIN}"
+    if ! command -v go >/dev/null 2>&1; then
+        GO_TAR="go1.22.8.linux-${BIN_ARCH}.tar.gz"
+        if curl -fsSL -o "/tmp/${GO_TAR}" "[invalid URL]" 2>/dev/null; then
+            rm -rf /usr/local/go && tar -C /usr/local -xzf "/tmp/${GO_TAR}"
+            rm -f "/tmp/${GO_TAR}"
+            export PATH=$PATH:/usr/local/go/bin
+        elif command -v apt-get >/dev/null 2>&1; then
+            apt-get install -y golang >/dev/null 2>&1 || true
+        fi
+    fi
+    if command -v go >/dev/null 2>&1; then
+        if [[ -n "$PROJECT_ROOT" && -f "$PROJECT_ROOT/main.go" ]]; then
+            (cd "$PROJECT_ROOT" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" .)
+            chmod +x "$TMP_BIN"
+            mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+            INSTALLED=1
+        else
+            TMP_SRC=$(mktemp -d)
+            if git clone --depth=1 "[invalid URL]" "$TMP_SRC" 2>/dev/null; then
+                (cd "$TMP_SRC" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" .)
+                chmod +x "$TMP_BIN"
+                mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+                INSTALLED=1
+            fi
+            rm -rf "$TMP_SRC"
+        fi
     fi
 fi
 
 # 校验核心二进制是否就绪
 if [[ ! -f /usr/local/bin/mproxy-core || ! -x /usr/local/bin/mproxy-core ]]; then
     echo -e "${RED}[错误]${PLAIN} 无法获取 mproxy-core 可执行文件！"
-    echo -e "若当前目录有源码，请执行: cd ~/mproxy && go mod tidy && go build -o /usr/local/bin/mproxy-core ."
+    echo -e "请确认 GitHub Release 已生成，或在源码目录执行: go mod tidy && go build -o /usr/local/bin/mproxy-core ."
     exit 1
 fi
 
 # 安装 CLI 快捷管理工具
-if [[ -f "$SCRIPT_DIR/mproxy.sh" ]]; then
-    cp "$SCRIPT_DIR/mproxy.sh" /usr/local/bin/mproxy
-    chmod +x /usr/local/bin/mproxy
-else
-    curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/mproxy.sh" -o /usr/local/bin/mproxy 2>/dev/null || true
-    chmod +x /usr/local/bin/mproxy
+TMP_SH="/tmp/mproxy.sh.$$"
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/mproxy.sh" ]]; then
+    cp -f "$SCRIPT_DIR/mproxy.sh" "$TMP_SH"
+    chmod +x "$TMP_SH"
+    mv -f "$TMP_SH" /usr/local/bin/mproxy
+elif curl -fsSL "[invalid URL]" -o "$TMP_SH" 2>/dev/null; then
+    chmod +x "$TMP_SH"
+    mv -f "$TMP_SH" /usr/local/bin/mproxy
 fi
 
-# 5. 生成生产环境配置与安全凭证
+# 5. 生成生产环境配置与安全凭据
 echo -e "${GREEN}[4/7]${PLAIN} 初始化配置与安全凭据..."
 mkdir -p /etc/mproxy
 
@@ -136,7 +179,7 @@ if [[ ! -f /etc/mproxy/cert.pem || ! -f /etc/mproxy/key.pem ]]; then
     chmod 600 /etc/mproxy/key.pem
 fi
 
-# 若不存在配置文件，则全自动生成高强度凭证配置文件
+# 若不存在配置文件，则全自动生成高强度凭据配置文件
 if [[ ! -f /etc/mproxy/config.json ]]; then
     VLESS_UUID=$(openssl rand -hex 16 | awk '{print substr($0,1,8)"-"substr($0,9,4)"-"substr($0,13,4)"-"substr($0,17,4)"-"substr($0,21,12)}')
     TROJAN_PW=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
@@ -156,7 +199,7 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     cat > /etc/mproxy/config.json << EOF
 {
   "log_level": "info",
-  "metrics_listen": "127.0.0.1:9090",
+  "metrics_listen": "[invalid URL]",
   "limits": {
     "max_conns": 20000,
     "max_conns_per_ip": 512,
@@ -174,18 +217,18 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
   "listeners": [
     {
       "type": "vless",
-      "listen": "0.0.0.0:443",
+      "listen": "[invalid URL]",
       "udp": true,
       "passwords": ["${VLESS_UUID}"],
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
         "key": "/etc/mproxy/key.pem"
       },
-      "fallback": "127.0.0.1:8088"
+      "fallback": "[invalid URL]"
     },
     {
       "type": "vless",
-      "listen": "0.0.0.0:8080",
+      "listen": "[invalid URL]",
       "udp": true,
       "passwords": ["${VLESS_UUID}"],
       "transport": {
@@ -197,7 +240,7 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     },
     {
       "type": "hysteria2",
-      "listen": "0.0.0.0:8443",
+      "listen": "[invalid URL]",
       "udp": true,
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
@@ -206,12 +249,12 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
       "hy2": {
         "password": "${HY2_PW}",
         "alpn": ["h3"],
-        "masquerade": "127.0.0.1:8088"
+        "masquerade": "[invalid URL]"
       }
     },
     {
       "type": "trojan",
-      "listen": "0.0.0.0:9443",
+      "listen": "[invalid URL]",
       "udp": true,
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
@@ -223,14 +266,14 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     },
     {
       "type": "shadowsocks",
-      "listen": "0.0.0.0:8388",
+      "listen": "[invalid URL]8",
       "udp": true,
       "method": "aes-256-gcm",
       "password": "${SS_PW}"
     },
     {
       "type": "socks5",
-      "listen": "127.0.0.1:1080",
+      "listen": "[invalid URL]",
       "udp": true,
       "users": {
         "admin": "${SOCKS_PW}"
@@ -262,9 +305,9 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
-net.netfilter.nf_conntrack_max = 262144
+[invalid URL]_conntrack_max = 262144
 net.netfilter.nf_conntrack_udp_timeout = 30
-net.netfilter.nf_conntrack_udp_timeout_stream = 120
+[invalid URL]_conntrack_udp_timeout_stream = 120
 EOF
 modprobe nf_conntrack >/dev/null 2>&1 || true
 sysctl --system >/dev/null 2>&1 || true
@@ -287,7 +330,7 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
 elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-port=443/tcp >/dev/null 2>&1 || true
     firewall-cmd --permanent --add-port=8443/udp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=20000-50000/udp >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port=20000:50000/udp >/dev/null 2>&1 || true
     firewall-cmd --permanent --add-port=8080/tcp >/dev/null 2>&1 || true
     firewall-cmd --permanent --add-port=9443/tcp >/dev/null 2>&1 || true
     firewall-cmd --permanent --add-port=8388/tcp >/dev/null 2>&1 || true
@@ -300,8 +343,8 @@ echo -e "${GREEN}[6/7]${PLAIN} 配置 systemd 系统服务..."
 cat > /etc/systemd/system/mproxy.service << 'EOF'
 [Unit]
 Description=mproxy multi-protocol proxy service
-After=network-online.target
-Wants=network-online.target
+After=[invalid URL]
+Wants=[invalid URL]
 
 [Service]
 Type=simple
@@ -316,7 +359,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=[invalid URL]
 EOF
 
 systemctl daemon-reload
@@ -327,16 +370,16 @@ systemctl restart mproxy
 echo -e "${GREEN}[7/7]${PLAIN} 验证服务运行状态..."
 sleep 1
 if systemctl is-active --quiet mproxy; then
-    echo -e "\n${GREEN}==========================================================${PLAIN}"
-    echo -e "${GREEN}       恭喜！mproxy 现代多协议代理服务已成功部署并启动！${PLAIN}"
-    echo -e "${GREEN}==========================================================${PLAIN}"
-    echo -e " 快捷管理命令: ${CYAN}mproxy${PLAIN} (在任意终端输入即可打开管理面板)"
-    echo -e " 配置文件路径: ${YELLOW}/etc/mproxy/config.json${PLAIN}"
-    echo -e " 服务状态查询: ${CYAN}systemctl status mproxy${PLAIN}"
-    echo -e " 实时日志查看: ${CYAN}journalctl -u mproxy -f${PLAIN}"
-    echo -e "----------------------------------------------------------\n"
+    echo -e "\n${GREEN}==================================================================${PLAIN}"
+    echo -e "${GREEN}          恭喜！mproxy 现代多协议代理服务已成功部署并启动！${PLAIN}"
+    echo -e "${GREEN}==================================================================${PLAIN}"
+    echo -e "  快捷管理命令: ${CYAN}mproxy${PLAIN} (在任意终端输入即可打开管理面板)"
+    echo -e "  配置文件路径: ${YELLOW}/etc/mproxy/config.json${PLAIN}"
+    echo -e "  服务状态查询: ${CYAN}systemctl status mproxy${PLAIN}"
+    echo -e "  实时日志查看: ${CYAN}journalctl -u mproxy -f${PLAIN}"
+    echo -e "------------------------------------------------------------------\n"
 
-    PUBLIC_IP=$(curl -s4 --max-time 3 ip.sb || curl -s4 --max-time 3 ifconfig.me || echo "YOUR_SERVER_IP")
+    PUBLIC_IP=$(curl -s4 --max-time 3 [invalid URL] || curl -s4 --max-time 3 [invalid URL] || echo "YOUR_SERVER_IP")
     /usr/local/bin/mproxy-core -sub -host "$PUBLIC_IP" -c /etc/mproxy/config.json
 else
     echo -e "${RED}[警告]${PLAIN} 服务启动异常，请执行: journalctl -u mproxy -n 30 查看详细原因"
