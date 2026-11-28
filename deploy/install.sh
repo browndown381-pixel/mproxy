@@ -82,7 +82,7 @@ fi
 
 # 策略 2：默认优先从 GitHub Releases 下载预编译二进制并校验 SHA256
 if [[ $INSTALLED -eq 0 ]]; then
-    RELEASE_BASE="[invalid URL]"
+    RELEASE_BASE="https://github.com/${GITHUB_REPO}/releases/latest/download"
     echo -e "${CYAN}正在从 GitHub Release (${GITHUB_REPO}) 获取预编译程序...${PLAIN}"
     if curl -fL --retry 3 -o "$TMP_BIN" "${RELEASE_BASE}/${BIN_NAME}" 2>/dev/null; then
         if curl -fsSL -o "/tmp/sha256sums.$$" "${RELEASE_BASE}/sha256sums.txt" 2>/dev/null; then
@@ -109,7 +109,7 @@ if [[ $INSTALLED -eq 0 ]]; then
         chmod +x "$TMP_BIN"
         mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
         INSTALLED=1
-    elif curl -fL --retry 2 -o "$TMP_BIN" "[invalid URL]" 2>/dev/null; then
+    elif curl -fL --retry 2 -o "$TMP_BIN" "https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}" 2>/dev/null; then
         echo -e "${CYAN}使用远程分支 dist/${BIN_NAME} 预编译二进制...${PLAIN}"
         chmod +x "$TMP_BIN"
         mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
@@ -122,7 +122,7 @@ if [[ $INSTALLED -eq 0 ]]; then
     echo -e "${YELLOW}未找到可用预编译包，正在配置 Go 环境从源码编译...${PLAIN}"
     if ! command -v go >/dev/null 2>&1; then
         GO_TAR="go1.22.8.linux-${BIN_ARCH}.tar.gz"
-        if curl -fsSL -o "/tmp/${GO_TAR}" "[invalid URL]" 2>/dev/null; then
+        if curl -fsSL -o "/tmp/${GO_TAR}" "https://go.dev/dl/${GO_TAR}" 2>/dev/null; then
             rm -rf /usr/local/go && tar -C /usr/local -xzf "/tmp/${GO_TAR}"
             rm -f "/tmp/${GO_TAR}"
             export PATH=$PATH:/usr/local/go/bin
@@ -138,7 +138,7 @@ if [[ $INSTALLED -eq 0 ]]; then
             INSTALLED=1
         else
             TMP_SRC=$(mktemp -d)
-            if git clone --depth=1 "[invalid URL]" "$TMP_SRC" 2>/dev/null; then
+            if git clone --depth=1 "https://github.com/${GITHUB_REPO}.git" "$TMP_SRC" 2>/dev/null; then
                 (cd "$TMP_SRC" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" .)
                 chmod +x "$TMP_BIN"
                 mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
@@ -162,7 +162,7 @@ if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/mproxy.sh" ]]; then
     cp -f "$SCRIPT_DIR/mproxy.sh" "$TMP_SH"
     chmod +x "$TMP_SH"
     mv -f "$TMP_SH" /usr/local/bin/mproxy
-elif curl -fsSL "[invalid URL]" -o "$TMP_SH" 2>/dev/null; then
+elif curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/mproxy.sh" -o "$TMP_SH" 2>/dev/null; then
     chmod +x "$TMP_SH"
     mv -f "$TMP_SH" /usr/local/bin/mproxy
 fi
@@ -199,7 +199,7 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     cat > /etc/mproxy/config.json << EOF
 {
   "log_level": "info",
-  "metrics_listen": "[invalid URL]",
+  "metrics_listen": "127.0.0.1:9090",
   "limits": {
     "max_conns": 20000,
     "max_conns_per_ip": 512,
@@ -217,18 +217,18 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
   "listeners": [
     {
       "type": "vless",
-      "listen": "[invalid URL]",
+      "listen": "0.0.0.0:443",
       "udp": true,
       "passwords": ["${VLESS_UUID}"],
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
         "key": "/etc/mproxy/key.pem"
       },
-      "fallback": "[invalid URL]"
+      "fallback": "127.0.0.1:8088"
     },
     {
       "type": "vless",
-      "listen": "[invalid URL]",
+      "listen": "0.0.0.0:8080",
       "udp": true,
       "passwords": ["${VLESS_UUID}"],
       "transport": {
@@ -240,7 +240,7 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     },
     {
       "type": "hysteria2",
-      "listen": "[invalid URL]",
+      "listen": "0.0.0.0:8443",
       "udp": true,
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
@@ -249,12 +249,12 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
       "hy2": {
         "password": "${HY2_PW}",
         "alpn": ["h3"],
-        "masquerade": "[invalid URL]"
+        "masquerade": "127.0.0.1:8088"
       }
     },
     {
       "type": "trojan",
-      "listen": "[invalid URL]",
+      "listen": "0.0.0.0:9443",
       "udp": true,
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
@@ -266,14 +266,14 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     },
     {
       "type": "shadowsocks",
-      "listen": "[invalid URL]8",
+      "listen": "0.0.0.0:8388",
       "udp": true,
       "method": "aes-256-gcm",
       "password": "${SS_PW}"
     },
     {
       "type": "socks5",
-      "listen": "[invalid URL]",
+      "listen": "127.0.0.1:1080",
       "udp": true,
       "users": {
         "admin": "${SOCKS_PW}"
@@ -305,9 +305,9 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
-[invalid URL]_conntrack_max = 262144
+net.netfilter.nf_conntrack_max = 262144
 net.netfilter.nf_conntrack_udp_timeout = 30
-[invalid URL]_conntrack_udp_timeout_stream = 120
+net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
 modprobe nf_conntrack >/dev/null 2>&1 || true
 sysctl --system >/dev/null 2>&1 || true
@@ -343,8 +343,8 @@ echo -e "${GREEN}[6/7]${PLAIN} 配置 systemd 系统服务..."
 cat > /etc/systemd/system/mproxy.service << 'EOF'
 [Unit]
 Description=mproxy multi-protocol proxy service
-After=[invalid URL]
-Wants=[invalid URL]
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -359,7 +359,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 
 [Install]
-WantedBy=[invalid URL]
+WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
@@ -379,7 +379,7 @@ if systemctl is-active --quiet mproxy; then
     echo -e "  实时日志查看: ${CYAN}journalctl -u mproxy -f${PLAIN}"
     echo -e "------------------------------------------------------------------\n"
 
-    PUBLIC_IP=$(curl -s4 --max-time 3 [invalid URL] || curl -s4 --max-time 3 [invalid URL] || echo "YOUR_SERVER_IP")
+    PUBLIC_IP=$(curl -s4 --max-time 3 ip.sb || curl -s4 --max-time 3 ifconfig.me || echo "YOUR_SERVER_IP")
     /usr/local/bin/mproxy-core -sub -host "$PUBLIC_IP" -c /etc/mproxy/config.json
 else
     echo -e "${RED}[警告]${PLAIN} 服务启动异常，请执行: journalctl -u mproxy -n 30 查看详细原因"
