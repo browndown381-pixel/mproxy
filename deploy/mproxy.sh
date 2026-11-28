@@ -96,7 +96,7 @@ view_sub() {
         return
     fi
     local host_arg="$1"
-    local srv_ip=$(curl -s4 --max-time 2 [invalid URL] || curl -s4 --max-time 2 [invalid URL] || echo "")
+    local srv_ip=$(curl -s4 --max-time 2 ip.sb || curl -s4 --max-time 2 ifconfig.me || echo "")
     if [[ -z "$host_arg" ]]; then
         # 优先读取已绑定的正规证书域名，或从 /etc/mproxy/cert.pem 自动提取非自签域名
         if [[ -f /etc/mproxy/domain ]]; then
@@ -137,7 +137,7 @@ edit_config() {
 apply_cert() {
     check_root
     local domain="$1"
-    local srv_ip=$(curl -s4 --max-time 3 [invalid URL] || curl -s4 --max-time 3 [invalid URL] || echo "")
+    local srv_ip=$(curl -s4 --max-time 3 ip.sb || curl -s4 --max-time 3 ifconfig.me || echo "")
 
     if [[ -z "$domain" ]]; then
         echo -e "${YELLOW}请输入已解析到当前服务器 ($srv_ip) 的域名: ${PLAIN}\c"
@@ -161,7 +161,7 @@ apply_cert() {
         fi
     fi
 
-    echo -e "${CYAN}正在安装 [invalid URL] 自动化证书工具...${PLAIN}"
+    echo -e "${CYAN}正在安装 acme.sh 自动化证书工具...${PLAIN}"
     if ! command -v socat >/dev/null 2>&1; then
         apt-get update -y >/dev/null 2>&1 && apt-get install -y socat >/dev/null 2>&1 || true
     fi
@@ -216,9 +216,9 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
-[invalid URL]_conntrack_max = 262144
-[invalid URL]_conntrack_udp_timeout = 30
-[invalid URL]_conntrack_udp_timeout_stream = 120
+net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
     modprobe nf_conntrack >/dev/null 2>&1 || true
     sysctl --system >/dev/null 2>&1 || true
@@ -272,8 +272,8 @@ update_mproxy() {
     esac
 
     local bin_name="mproxy-linux-${arch}"
-    local release_base="[invalid URL]"
-    local sh_url="[invalid URL]"
+    local release_base="https://github.com/${GITHUB_REPO}/releases/latest/download"
+    local sh_url="https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/mproxy.sh"
     local tmp_bin="/tmp/${bin_name}.$$"
     local updated=0
 
@@ -303,7 +303,7 @@ update_mproxy() {
             echo -e "${YELLOW}未找到 Release 包，正在拉取 ${GITHUB_REPO} 最新源码编译...${PLAIN}"
             local src_dir
             src_dir=$(mktemp -d)
-            if git clone --depth=1 "[invalid URL]" "$src_dir"; then
+            if git clone --depth=1 "https://github.com/${GITHUB_REPO}.git" "$src_dir"; then
                 if (cd "$src_dir" && go mod tidy && go build -trimpath -ldflags="-s -w" -o "$tmp_bin" .); then
                     chmod +x "$tmp_bin"
                     mv -f "$tmp_bin" "$BIN_CORE"
@@ -313,7 +313,7 @@ update_mproxy() {
             rm -rf "$src_dir"
         else
             echo -e "${YELLOW}正在调用 ${GITHUB_REPO} 在线安装器完成更新...${PLAIN}"
-            curl -fsSL "[invalid URL]" | GITHUB_REPO="$GITHUB_REPO" bash
+            curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh" | GITHUB_REPO="$GITHUB_REPO" bash
             exit 0
         fi
     fi
