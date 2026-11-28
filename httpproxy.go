@@ -41,13 +41,17 @@ func (h *httpHandler) handle(ctx context.Context, c net.Conn) {
 	br := bufio.NewReaderSize(c, 8192)
 	req, err := http.ReadRequest(br)
 	if err != nil {
-		h.guard.Fail(ip)
 		return
 	}
 	if !h.authOK(req) {
 		_, _ = c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-		h.guard.Fail(ip)
+		if strings.TrimSpace(req.Header.Get("Proxy-Authorization")) != "" {
+			h.guard.Fail(ip)
+		}
 		return
+	}
+	if len(h.users) > 0 {
+		h.guard.AuthSuccess(ip)
 	}
 
 	var host string

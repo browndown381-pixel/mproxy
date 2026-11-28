@@ -26,7 +26,62 @@ type Stats struct {
 
 var stats Stats
 
-// ---------- 连接守卫：并发控制、限流与防主动探测封禁（含已认证白名单保护） ----------
+// ---------- 连接守卫：并发控制、限流与防主动探测封禁（含已认证白名单与可信 CDN 保护） ----------
+
+var coreCloudflarePrefixes = func() []netip.Prefix {
+	cidrs := []string{
+		// Official Cloudflare IPv4 ranges
+		"173.245.48.0/20",
+		"103.21.244.0/22",
+		"103.22.200.0/22",
+		"103.31.4.0/22",
+		"141.101.64.0/18",
+		"108.162.192.0/18",
+		"190.93.240.0/20",
+		"188.114.96.0/20",
+		"197.234.240.0/22",
+		"198.41.128.0/17",
+		"162.158.0.0/15",
+		"104.16.0.0/13",
+		"104.24.0.0/14",
+		"172.64.0.0/13",
+		"131.0.72.0/22",
+		// Official Cloudflare IPv6 ranges
+		"2400:cb00::/32",
+		"2606:4700::/32",
+		"2803:f800::/32",
+		"2405:b500::/32",
+		"2405:8100::/32",
+		"2a06:98c0::/29",
+		"2c0f:f248::/32",
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, s := range cidrs {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
+func isCloudflareIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range coreCloudflarePrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrustedProxyPeer(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || isCloudflareIP(ip)
+}
 
 type failRec struct {
 	count int
@@ -104,11 +159,16 @@ func addrOf(c net.Conn) netip.Addr {
 
 // Acquire 检查全局并发上限、单 IP 限制及黑名单状态
 func (g *Guard) Acquire(ip netip.Addr) bool {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
+	proxyPeer := isTrustedProxyPeer(ip)
+
 	g.mu.Lock()
 	now := time.Now()
 	until, isTrusted := g.trusted[ip]
 	isTrusted = isTrusted && now.Before(until)
-	if !isTrusted {
+	if !isTrusted && !proxyPeer {
 		if f := g.fails[ip]; f != nil && now.Before(f.until) {
 			g.mu.Unlock()
 			stats.Banned.Add(1)
@@ -118,6 +178,9 @@ func (g *Guard) Acquire(ip netip.Addr) bool {
 	maxPerIP := g.lim.MaxConnsPerIP
 	if isTrusted && maxPerIP < 2048 {
 		maxPerIP = 2048
+	}
+	if proxyPeer {
+		maxPerIP = max(maxPerIP, min(g.lim.MaxConns, 4096))
 	}
 	if g.conns[ip] >= maxPerIP {
 		g.mu.Unlock()
@@ -137,6 +200,9 @@ func (g *Guard) Acquire(ip netip.Addr) bool {
 }
 
 func (g *Guard) Release(ip netip.Addr) {
+	if ip.IsValid() {
+		ip = ip.Unmap()
+	}
 	g.mu.Lock()
 	if g.conns[ip]--; g.conns[ip] <= 0 {
 		delete(g.conns, ip)
@@ -147,7 +213,11 @@ func (g *Guard) Release(ip netip.Addr) {
 
 // AuthSuccess 标记某客户端 IP 已成功通过代理认证，2 小时内免于误封并清除历史失败记录
 func (g *Guard) AuthSuccess(ip netip.Addr) {
-	if !ip.IsValid() || ip.IsLoopback() {
+	if !ip.IsValid() {
+		return
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
 		return
 	}
 	g.mu.Lock()
@@ -156,10 +226,14 @@ func (g *Guard) AuthSuccess(ip netip.Addr) {
 	g.mu.Unlock()
 }
 
-// Fail 记录一次明确的认证口令错误，达到阈值后自动拉黑（已认证用户 IP 免疫误封）
+// Fail 记录一次明确的认证口令错误，达到阈值后自动拉黑（已认证用户与可信反向代理/CDN IP 免疫误封）
 func (g *Guard) Fail(ip netip.Addr) {
 	stats.AuthFail.Add(1)
-	if !ip.IsValid() || ip.IsLoopback() {
+	if !ip.IsValid() {
+		return
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || isTrustedProxyPeer(ip) {
 		return
 	}
 	g.mu.Lock()
@@ -191,6 +265,12 @@ func (g *Guard) Fail(ip netip.Addr) {
 
 // ---------- 智能出站拨号（IPv6 路由自检 + Stale-While-Revalidate DNS 缓存 + SSRF 防护） ----------
 
+const (
+	maxDNSCacheEntries = 4096
+	dnsCacheTTL        = 2 * time.Minute
+	dnsCacheSWRWindow  = 2 * time.Minute
+)
+
 type dnsEntry struct {
 	ips        []net.IP
 	expiresAt  time.Time
@@ -204,6 +284,15 @@ type Outbound struct {
 	hasIPv6      bool
 	dnsMu        sync.RWMutex
 	dnsCache     map[string]dnsEntry
+}
+
+func (o *Outbound) InvalidateDNS(host string) {
+	if host == "" {
+		return
+	}
+	o.dnsMu.Lock()
+	delete(o.dnsCache, host)
+	o.dnsMu.Unlock()
 }
 
 func NewOutbound(c OutboundConfig) (*Outbound, error) {
@@ -303,14 +392,39 @@ func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, e
 		return nil, errors.New("no routable destination ip available")
 	}
 
+	now := time.Now()
 	o.dnsMu.Lock()
+	o.evictDNSCacheLocked(now, host)
 	o.dnsCache[host] = dnsEntry{
 		ips:        valid,
-		expiresAt:  time.Now().Add(5 * time.Minute),
+		expiresAt:  now.Add(dnsCacheTTL),
 		refreshing: false,
 	}
 	o.dnsMu.Unlock()
 	return valid, nil
+}
+
+func (o *Outbound) evictDNSCacheLocked(now time.Time, incomingHost string) {
+	if _, exists := o.dnsCache[incomingHost]; exists && len(o.dnsCache) <= maxDNSCacheEntries {
+		return
+	}
+	if len(o.dnsCache) < maxDNSCacheEntries {
+		return
+	}
+	for k, v := range o.dnsCache {
+		if now.After(v.expiresAt) {
+			delete(o.dnsCache, k)
+		}
+	}
+	for k := range o.dnsCache {
+		if len(o.dnsCache) < maxDNSCacheEntries {
+			break
+		}
+		if k == incomingHost {
+			continue
+		}
+		delete(o.dnsCache, k)
+	}
 }
 
 func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, error) {
@@ -332,8 +446,8 @@ func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, er
 		if now.Before(e.expiresAt) {
 			return e.ips, nil
 		}
-		// Stale-While-Revalidate: 过期 30 分钟内零等待返回缓存 IP，后台异步刷新
-		if now.Sub(e.expiresAt) < 30*time.Minute {
+		// Stale-While-Revalidate: 过期 2 分钟内零等待返回缓存 IP，后台异步刷新
+		if now.Sub(e.expiresAt) < dnsCacheSWRWindow {
 			o.dnsMu.Lock()
 			cur, stillOK := o.dnsCache[host]
 			needRefresh := stillOK && !cur.refreshing && now.After(cur.expiresAt)
@@ -393,6 +507,9 @@ func (o *Outbound) Dial(ctx context.Context, host string, port int) (net.Conn, e
 			break
 		}
 	}
+	if lastErr != nil && ctx.Err() == nil && net.ParseIP(host) == nil {
+		o.InvalidateDNS(host)
+	}
 	return nil, lastErr
 }
 
@@ -451,17 +568,27 @@ func (c *bufConn) CloseWrite() error {
 	return nil
 }
 
-// unwrapTCPConn 仅解包明文透传的 *net.TCPConn 以便利用 Linux splice(2) 零拷贝（绝不穿透 TLS/加密层）
-func unwrapTCPConn(c net.Conn) (*net.TCPConn, *bufio.Reader) {
-	if bc, ok := c.(*bufConn); ok {
-		if tc, ok := bc.Conn.(*net.TCPConn); ok {
-			return tc, bc.r
+type lastActiveProvider interface {
+	LastActiveNano() int64
+}
+
+func connLastActive(c net.Conn) int64 {
+	for depth := 0; c != nil && depth < 8; depth++ {
+		if p, ok := c.(lastActiveProvider); ok {
+			return p.LastActiveNano()
+		}
+		switch v := c.(type) {
+		case *bufConn:
+			c = v.Conn
+		case *tls.Conn:
+			c = v.NetConn()
+		case *ssConn:
+			c = v.Conn
+		default:
+			return 0
 		}
 	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		return tc, nil
-	}
-	return nil, nil
+	return 0
 }
 
 // enableTCPNoDelay 穿透外层协议包装，为底层 TCP 套接字开启 TCP_NODELAY 降低首包交互延迟
@@ -493,74 +620,109 @@ func relay(a, b net.Conn, idle time.Duration) {
 
 	enableTCPNoDelay(a)
 	enableTCPNoDelay(b)
+	_ = a.SetWriteDeadline(time.Time{})
+	_ = b.SetWriteDeadline(time.Time{})
+
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	var halfClosed atomic.Bool
+	var halfCloseNano atomic.Int64
+	var aborted atomic.Bool
+
+	poll := idle
+	if poll > 15*time.Second {
+		poll = 15 * time.Second
+	}
+	if poll <= 0 {
+		poll = 30 * time.Second
+	}
+
+	closeGrace := 20 * time.Second
+	if idle > 0 && idle < closeGrace {
+		closeGrace = idle
+	}
+
+	effectiveLatest := func() int64 {
+		return max(lastActive.Load(), connLastActive(a), connLastActive(b))
+	}
 
 	done := make(chan error, 2)
 
 	cp := func(dst, src net.Conn, ctr *atomic.Int64) {
-		// 先清空 src 可能存在的 bufio 预读缓存
-		if bc, ok := src.(*bufConn); ok && bc.r != nil && bc.r.Buffered() > 0 {
-			buffered := bc.r.Buffered()
-			head, _ := bc.r.Peek(buffered)
-			if len(head) > 0 {
-				_ = dst.SetWriteDeadline(time.Now().Add(idle))
-				if _, werr := dst.Write(head); werr != nil {
-					done <- werr
-					return
-				}
-				ctr.Add(int64(len(head)))
-				_, _ = bc.r.Discard(len(head))
-			}
-		}
-
-		rawSrc, r := unwrapTCPConn(src)
-		rawDst, _ := unwrapTCPConn(dst)
-		// 零拷贝通道：仅当双方均为明文底层 TCP 套接字且无预读残留时，触发 Linux splice(2)
-		if rawSrc != nil && rawDst != nil && (r == nil || r.Buffered() == 0) {
-			_ = rawSrc.SetReadDeadline(time.Time{})
-			_ = rawDst.SetWriteDeadline(time.Time{})
-			n, copyErr := io.Copy(rawDst, rawSrc)
-			ctr.Add(n)
-			if copyErr == nil {
-				closeWrite(dst)
-			}
-			done <- copyErr
-			return
-		}
-
 		bp := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bp)
 		buf := *bp
 
-		var lastUpdate time.Time
-		interval := idle / 4
-		if interval > 15*time.Second {
-			interval = 15 * time.Second
-		}
-		if interval < time.Second {
-			interval = time.Second
-		}
-
 		var err error
 		for {
+			wait := poll
 			now := time.Now()
-			if now.Sub(lastUpdate) >= interval {
-				_ = src.SetReadDeadline(now.Add(idle))
-				_ = dst.SetWriteDeadline(now.Add(idle))
-				lastUpdate = now
+			if halfClosed.Load() {
+				ref := max(effectiveLatest(), halfCloseNano.Load())
+				rem := closeGrace - now.Sub(time.Unix(0, ref))
+				if rem <= 0 {
+					rem = time.Millisecond
+				}
+				if rem < wait {
+					wait = rem
+				}
+			} else if idle > 0 {
+				rem := idle - now.Sub(time.Unix(0, effectiveLatest()))
+				if rem <= 0 {
+					rem = time.Millisecond
+				}
+				if rem < wait {
+					wait = rem
+				}
 			}
+			_ = src.SetReadDeadline(now.Add(wait))
 
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				lastActive.Store(time.Now().UnixNano())
+				if idle > 0 {
+					_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				}
+				nw, werr := dst.Write(buf[:n])
+				if nw > 0 {
+					lastActive.Store(time.Now().UnixNano())
+					ctr.Add(int64(nw))
+				}
+				if werr != nil {
 					err = werr
 					break
 				}
-				ctr.Add(int64(n))
+				if nw != n {
+					err = io.ErrShortWrite
+					break
+				}
 			}
 			if rerr != nil {
-				if !errors.Is(rerr, io.EOF) {
+				if aborted.Load() {
 					err = rerr
+					break
 				}
+				if errors.Is(rerr, io.EOF) {
+					halfCloseNano.CompareAndSwap(0, time.Now().UnixNano())
+					halfClosed.Store(true)
+					break
+				}
+				var ne net.Error
+				if errors.As(rerr, &ne) && ne.Timeout() {
+					latest := effectiveLatest()
+					if halfClosed.Load() {
+						ref := max(latest, halfCloseNano.Load())
+						if time.Since(time.Unix(0, ref)) < closeGrace {
+							continue
+						}
+						rerr = nil
+						break
+					}
+					if idle <= 0 || time.Since(time.Unix(0, latest)) < idle {
+						continue
+					}
+				}
+				err = rerr
 				break
 			}
 		}
@@ -575,6 +737,7 @@ func relay(a, b net.Conn, idle time.Duration) {
 
 	if err := <-done; err != nil {
 		// 任一侧异常中断时立即唤醒并终止另一侧阻塞的读写，等待双协程全部安全退出后再释放调用栈资源
+		aborted.Store(true)
 		_ = a.SetDeadline(time.Now())
 		_ = b.SetDeadline(time.Now())
 		_ = a.Close()

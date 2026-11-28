@@ -1,0 +1,532 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// tcpPair creates a real loopback *net.TCPConn pair so relay is tested over real OS TCP sockets
+// (verifying both bidirectional idle logic and removal of the infinite TCP splice shortcut).
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	type accepted struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan accepted, 1)
+	go func() {
+		c, err := ln.Accept()
+		ch <- accepted{c: c, err: err}
+	}()
+
+	c1, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := <-ch
+	if acc.err != nil {
+		_ = c1.Close()
+		t.Fatal(acc.err)
+	}
+	t.Cleanup(func() {
+		_ = c1.Close()
+		_ = acc.c.Close()
+	})
+	return c1.(*net.TCPConn), acc.c.(*net.TCPConn)
+}
+
+type mockHeartbeatConn struct {
+	net.Conn
+	lastNano atomic.Int64
+}
+
+func (m *mockHeartbeatConn) LastActiveNano() int64 {
+	return m.lastNano.Load()
+}
+
+// 1. Unidirectional active stream in relay stays alive well past idle (and honors LastActiveNano()).
+func TestRelayUnidirectionalActiveStreamSurvivesIdle(t *testing.T) {
+	clientSide, proxyClientSide := tcpPair(t)
+	proxyUpSide, serverSide := tcpPair(t)
+
+	idle := 200 * time.Millisecond
+	relayDone := make(chan struct{})
+	go func() {
+		relay(proxyClientSide, proxyUpSide, idle)
+		close(relayDone)
+	}()
+
+	// Server streams continuously for ~650ms (> 3x idle) while client sends 0 bytes.
+	const ticks = 16
+	chunk := bytes.Repeat([]byte("S"), 1024)
+	errCh := make(chan error, 1)
+	go func() {
+		defer serverSide.Close()
+		for i := 0; i < ticks; i++ {
+			if _, err := serverSide.Write(chunk); err != nil {
+				errCh <- fmt.Errorf("server write %d failed: %w", i, err)
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		errCh <- nil
+	}()
+
+	got, err := io.ReadAll(clientSide)
+	if err != nil {
+		t.Fatalf("client ReadAll failed during unidirectional stream: %v", err)
+	}
+	if serr := <-errCh; serr != nil {
+		t.Fatal(serr)
+	}
+	if len(got) != ticks*len(chunk) {
+		t.Fatalf("stream byte count mismatch: got %d, want %d", len(got), ticks*len(chunk))
+	}
+	_ = clientSide.Close()
+
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not exit cleanly after stream completion")
+	}
+
+	// Verify LastActiveNano() hook (wrapped inside *bufConn) also keeps an application-idle connection alive.
+	cA, pA := tcpPair(t)
+	pB, sB := tcpPair(t)
+	hb := &mockHeartbeatConn{Conn: pA}
+	hb.lastNano.Store(time.Now().UnixNano())
+	wrappedClient := &bufConn{Conn: hb, r: bufio.NewReaderSize(hb, 4096)}
+
+	hbStop := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(40 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-tk.C:
+				hb.lastNano.Store(time.Now().UnixNano())
+			}
+		}
+	}()
+
+	hbRelayDone := make(chan struct{})
+	go func() {
+		relay(wrappedClient, pB, 180*time.Millisecond)
+		close(hbRelayDone)
+	}()
+
+	time.Sleep(480 * time.Millisecond) // > 2.5x idle with 0 application bytes, kept alive by LastActiveNano()
+	close(hbStop)
+
+	msg := []byte("post-heartbeat-payload")
+	if _, err := cA.Write(msg); err != nil {
+		t.Fatalf("write after heartbeat idle failed: %v", err)
+	}
+	recv := make([]byte, len(msg))
+	_ = sB.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(sB, recv); err != nil || !bytes.Equal(recv, msg) {
+		t.Fatalf("read after heartbeat idle failed: got %q, err=%v", recv, err)
+	}
+	_ = cA.Close()
+	_ = sB.Close()
+	<-hbRelayDone
+}
+
+// 2. Bidirectional true idle in relay closes cleanly around idle (including plaintext TCP sockets and half-close grace).
+func TestRelayBidirectionalTrueIdleTimeout(t *testing.T) {
+	cSide, pClient := tcpPair(t)
+	pUp, sSide := tcpPair(t)
+	defer cSide.Close()
+	defer sSide.Close()
+
+	idle := 200 * time.Millisecond
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		relay(pClient, pUp, idle)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		elapsed := time.Since(start)
+		if elapsed < 140*time.Millisecond || elapsed > 1200*time.Millisecond {
+			t.Fatalf("unexpected relay idle duration: got %v, want ~%v", elapsed, idle)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay leaked plaintext TCP connections past idle timeout")
+	}
+
+	// Half-close orphan check: client sends EOF, upstream never sends or closes -> finishes around closeGrace.
+	c2, pC2 := tcpPair(t)
+	pU2, s2 := tcpPair(t)
+	defer s2.Close()
+
+	startHalf := time.Now()
+	doneHalf := make(chan struct{})
+	go func() {
+		relay(pC2, pU2, 220*time.Millisecond)
+		close(doneHalf)
+	}()
+	_ = c2.CloseWrite()
+
+	select {
+	case <-doneHalf:
+		if elapsed := time.Since(startHalf); elapsed > 1200*time.Millisecond {
+			t.Fatalf("half-closed relay took too long: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("half-closed relay hung instead of expiring after closeGrace")
+	}
+	_ = c2.Close()
+}
+
+type slowWriteConn struct {
+	net.Conn
+	writeDelay time.Duration
+}
+
+func (s *slowWriteConn) Write(p []byte) (int, error) {
+	time.Sleep(s.writeDelay)
+	return s.Conn.Write(p)
+}
+
+// 3. Delayed burst after near-idle read does NOT fail with stale WriteDeadline.
+func TestRelayPostReadWriteDeadlineNoStaleTimeout(t *testing.T) {
+	cSide, pClient := tcpPair(t)
+	pUp, sSide := tcpPair(t)
+
+	idle := 220 * time.Millisecond
+	// Wrap dst with a 110ms write delay: after a 150ms read wait, total elapsed since Read started is 260ms > idle (220ms),
+	// which would fail if WriteDeadline had been set before Read blocked, but succeeds when set AFTER Read returns n > 0.
+	slowUp := &slowWriteConn{Conn: pUp, writeDelay: 110 * time.Millisecond}
+
+	relayDone := make(chan struct{})
+	go func() {
+		relay(pClient, slowUp, idle)
+		close(relayDone)
+	}()
+
+	time.Sleep(150 * time.Millisecond) // near-idle wait before sending burst
+	burst := bytes.Repeat([]byte("B"), 8192)
+	if _, err := cSide.Write(burst); err != nil {
+		t.Fatalf("client burst write failed: %v", err)
+	}
+	_ = cSide.CloseWrite()
+
+	got := make([]byte, len(burst))
+	_ = sSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(sSide, got); err != nil {
+		t.Fatalf("server failed to receive delayed burst (stale WriteDeadline bug): %v", err)
+	}
+	if !bytes.Equal(got, burst) {
+		t.Fatal("burst payload mismatch")
+	}
+	_ = sSide.Close()
+	_ = cSide.Close()
+
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not finish cleanly")
+	}
+}
+
+type spoofAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c *spoofAddrConn) RemoteAddr() net.Addr {
+	return c.remote
+}
+
+// 4. Guard never bans Cloudflare IPs, and httpHandler does NOT self-ban on preconnects or initial 407 challenges,
+// while still banning after wrong Proxy-Authorization credentials.
+func TestGuardCloudflareAndHTTPProxyNoSelfBan(t *testing.T) {
+	// 4a. Cloudflare CIDR & trusted proxy peer checks + high per-IP limit.
+	cfIPs := []string{
+		"173.245.49.10",
+		"104.16.88.1",
+		"172.68.12.34",
+		"131.0.73.5",
+		"2606:4700::6810:1",
+		"2a06:98c0::1",
+	}
+	for _, s := range cfIPs {
+		ip := netip.MustParseAddr(s)
+		if !isCloudflareIP(ip) || !isTrustedProxyPeer(ip) {
+			t.Fatalf("expected %s to be recognized as Cloudflare / trusted proxy peer", s)
+		}
+	}
+	untrusted := []string{"203.0.113.10", "198.51.100.99", "8.8.8.8", "2001:4860:4860::8888"}
+	for _, s := range untrusted {
+		ip := netip.MustParseAddr(s)
+		if isCloudflareIP(ip) || isTrustedProxyPeer(ip) {
+			t.Fatalf("expected public IP %s NOT to be trusted proxy peer", s)
+		}
+	}
+
+	lim := testLimits()
+	lim.MaxConns = 5000
+	lim.MaxConnsPerIP = 512
+	lim.BanAfterFailures = 3
+	g := NewGuard(lim)
+	defer g.Close()
+
+	cfPeer := netip.MustParseAddr("172.68.1.99")
+	for i := 0; i < 20; i++ {
+		g.Fail(cfPeer)
+	}
+	// Acquire 600 concurrent slots (> 512 default MaxConnsPerIP) for Cloudflare PoP IP.
+	for i := 0; i < 600; i++ {
+		if !g.Acquire(cfPeer) {
+			t.Fatalf("Guard rejected Cloudflare IP at conn %d (should never ban and allow up to 4096)", i)
+		}
+	}
+	for i := 0; i < 600; i++ {
+		g.Release(cfPeer)
+	}
+
+	// 4b. httpHandler preconnects, unauthenticated 407s, wrong passwords, and valid auth.
+	echoAddr := startEchoTCP(t)
+	out := newOut(t)
+	hg := NewGuard(lim)
+	defer hg.Close()
+
+	hh := &httpHandler{
+		users: map[string]string{"alice": "s3cr3t"},
+		out:   out,
+		guard: hg,
+		lim:   lim,
+	}
+
+	var currentRemoteIP atomic.Value
+	currentRemoteIP.Store("203.0.113.55")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		wg.Wait()
+	})
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			ipStr := currentRemoteIP.Load().(string)
+			wrapped := &spoofAddrConn{
+				Conn:   raw,
+				remote: &net.TCPAddr{IP: net.ParseIP(ipStr), Port: 51000},
+			}
+			ip := addrOf(wrapped)
+			if !hg.Acquire(ip) {
+				_ = wrapped.Close()
+				continue
+			}
+			wg.Add(1)
+			go func() {
+				defer func() {
+					_ = wrapped.Close()
+					hg.Release(ip)
+					wg.Done()
+				}()
+				hh.handle(ctx, wrapped)
+			}()
+		}
+	}()
+
+	proxyAddr := ln.Addr().String()
+	browserIP := netip.MustParseAddr("203.0.113.55")
+
+	// 10 empty browser preconnects (immediate EOF without HTTP request).
+	for i := 0; i < 10; i++ {
+		c, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+	}
+	time.Sleep(30 * time.Millisecond)
+	if !hg.Acquire(browserIP) {
+		t.Fatal("browser IP was self-banned after 10 empty preconnects")
+	}
+	hg.Release(browserIP)
+
+	// 10 initial unauthenticated CONNECT requests (no Proxy-Authorization header -> 407 challenge).
+	for i := 0; i < 10; i++ {
+		c, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoAddr, echoAddr)
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		_ = c.Close()
+		if err != nil || resp.StatusCode != 407 {
+			t.Fatalf("iter %d: expected 407 challenge, got err=%v resp=%v", i, err, resp)
+		}
+	}
+	if !hg.Acquire(browserIP) {
+		t.Fatal("browser IP was self-banned after 10 unauthenticated 407 challenges")
+	}
+	hg.Release(browserIP)
+
+	// Valid credentials succeed and mark browserIP trusted via AuthSuccess.
+	validCred := base64.StdEncoding.EncodeToString([]byte("alice:s3cr3t"))
+	cOK, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(cOK, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", echoAddr, echoAddr, validCred)
+	brOK := bufio.NewReader(cOK)
+	respOK, err := http.ReadResponse(brOK, nil)
+	if err != nil || respOK.StatusCode != 200 {
+		_ = cOK.Close()
+		t.Fatalf("authenticated CONNECT failed: err=%v resp=%v", err, respOK)
+	}
+	expectEcho(t, &bufConn{Conn: cOK, r: brOK}, "http-proxy-authenticated-echo")
+	_ = cOK.Close()
+
+	// Wrong Proxy-Authorization password from an unauthenticated public IP DOES trigger ban after BanAfterFailures (3).
+	attackerStr := "198.51.100.77"
+	attackerIP := netip.MustParseAddr(attackerStr)
+	currentRemoteIP.Store(attackerStr)
+	badCred := base64.StdEncoding.EncodeToString([]byte("alice:wrongpass"))
+	for i := 0; i < 3; i++ {
+		cBad, err := net.Dial("tcp", proxyAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(cBad, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", echoAddr, echoAddr, badCred)
+		respBad, err := http.ReadResponse(bufio.NewReader(cBad), nil)
+		_ = cBad.Close()
+		if err != nil || respBad.StatusCode != 407 {
+			t.Fatalf("bad auth iter %d: expected 407, got err=%v resp=%v", i, err, respBad)
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	if hg.Acquire(attackerIP) {
+		hg.Release(attackerIP)
+		t.Fatal("expected attacker IP to be banned after 3 wrong Proxy-Authorization attempts")
+	}
+}
+
+// 5. Outbound invalidates cached DNS entry when dial fails, and caps dnsCache at 4096 entries.
+func TestOutboundInvalidateDNSOnDialFailureAndCacheCap(t *testing.T) {
+	out := newOut(t)
+
+	// Allocate and immediately close a local TCP listener to obtain a guaranteed-refused port.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	const host = "dead-edge.example.invalid"
+	out.dnsMu.Lock()
+	out.dnsCache[host] = dnsEntry{
+		ips:       []net.IP{net.ParseIP("127.0.0.1").To4()},
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	out.dnsMu.Unlock()
+
+	// Verify ResolveTarget hits the cache prior to Dial.
+	ips, err := out.ResolveTarget(context.Background(), host)
+	if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("expected cached IP before dial, got ips=%v err=%v", ips, err)
+	}
+
+	// Dial fails against the dead port -> must immediately purge host from dnsCache.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := out.Dial(ctx, host, closedPort)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("expected Dial to closed port to fail")
+	}
+
+	out.dnsMu.RLock()
+	_, stillCached := out.dnsCache[host]
+	out.dnsMu.RUnlock()
+	if stillCached {
+		t.Fatal("expected dead host DNS cache entry to be invalidated after failed Dial")
+	}
+
+	// Verify dnsCache cap (4096) sweeps expired entries first and never exceeds 4096 entries.
+	now := time.Now()
+	out.dnsMu.Lock()
+	for i := 0; i < maxDNSCacheEntries; i++ {
+		exp := now.Add(dnsCacheTTL)
+		if i < 100 {
+			exp = now.Add(-time.Second) // 100 expired entries
+		}
+		h := fmt.Sprintf("host-%d.example.com", i)
+		out.dnsCache[h] = dnsEntry{
+			ips:       []net.IP{net.IPv4(1, 1, 1, 1)},
+			expiresAt: exp,
+		}
+	}
+	out.evictDNSCacheLocked(now, "new-after-expired.example.com")
+	out.dnsCache["new-after-expired.example.com"] = dnsEntry{
+		ips:       []net.IP{net.IPv4(1, 1, 1, 2)},
+		expiresAt: now.Add(dnsCacheTTL),
+	}
+	afterSweepLen := len(out.dnsCache)
+
+	// Fill completely with fresh entries and verify hard cap <= 4096 even when none are expired.
+	for i := 0; len(out.dnsCache) < maxDNSCacheEntries; i++ {
+		h := fmt.Sprintf("fill-%d.example.com", i)
+		out.dnsCache[h] = dnsEntry{
+			ips:       []net.IP{net.IPv4(1, 1, 1, 3)},
+			expiresAt: now.Add(dnsCacheTTL),
+		}
+	}
+	for i := 0; i < 50; i++ {
+		nh := fmt.Sprintf("overflow-%d.example.com", i)
+		out.evictDNSCacheLocked(now, nh)
+		out.dnsCache[nh] = dnsEntry{
+			ips:       []net.IP{net.IPv4(1, 1, 1, 4)},
+			expiresAt: now.Add(dnsCacheTTL),
+		}
+	}
+	finalLen := len(out.dnsCache)
+	_, hasExpired := out.dnsCache["host-0.example.com"]
+	out.dnsMu.Unlock()
+
+	if hasExpired {
+		t.Fatal("expected expired entry host-0.example.com to be swept first")
+	}
+	if afterSweepLen != maxDNSCacheEntries-100+1 {
+		t.Fatalf("unexpected cache size after sweeping 100 expired entries: got %d, want %d", afterSweepLen, maxDNSCacheEntries-100+1)
+	}
+	if finalLen > maxDNSCacheEntries {
+		t.Fatalf("dnsCache exceeded cap %d: got %d", maxDNSCacheEntries, finalLen)
+	}
+}
