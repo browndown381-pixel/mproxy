@@ -1,0 +1,480 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func buildMaskedWSFrame(opcode byte, payload []byte, mask [4]byte) []byte {
+	var hdr []byte
+	hdr = append(hdr, 0x80|(opcode&0x0F))
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr = append(hdr, 0x80|byte(n))
+	case n <= 65535:
+		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n))
+	default:
+		var ext [8]byte
+		binary.BigEndian.PutUint64(ext[:], uint64(n))
+		hdr = append(hdr, 0x80|127)
+		hdr = append(hdr, ext[:]...)
+	}
+	hdr = append(hdr, mask[:]...)
+	out := make([]byte, len(hdr)+n)
+	copy(out, hdr)
+	for i := 0; i < n; i++ {
+		out[len(hdr)+i] = payload[i] ^ mask[i&3]
+	}
+	return out
+}
+
+func readServerWSFrame(r io.Reader) (opcode byte, payload []byte, err error) {
+	var b [2]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return 0, nil, err
+	}
+	opcode = b[0] & 0x0F
+	masked := (b[1] & 0x80) != 0
+	lenCode := int(b[1] & 0x7F)
+	var plen int
+	switch lenCode {
+	case 126:
+		var s [2]byte
+		if _, err := io.ReadFull(r, s[:]); err != nil {
+			return 0, nil, err
+		}
+		plen = int(binary.BigEndian.Uint16(s[:]))
+	case 127:
+		var l [8]byte
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return 0, nil, err
+		}
+		plen = int(binary.BigEndian.Uint64(l[:]))
+	default:
+		plen = lenCode
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, mask[:]); err != nil {
+			return 0, nil, err
+		}
+	}
+	payload = make([]byte, plen)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i&3]
+		}
+	}
+	return opcode, payload, nil
+}
+
+func dialUpgradedWSPair(t *testing.T, cfg *WSConfig) (client net.Conn, clientBR *bufio.Reader, serverWS *wsConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	type upgradeRes struct {
+		ws  net.Conn
+		err error
+	}
+	ch := make(chan upgradeRes, 1)
+	go func() {
+		raw, aErr := ln.Accept()
+		if aErr != nil {
+			ch <- upgradeRes{err: aErr}
+			return
+		}
+		br := bufio.NewReaderSize(raw, 8192)
+		wsC, uErr := UpgradeWebSocket(raw, br, cfg)
+		if uErr != nil {
+			_ = raw.Close()
+		}
+		ch <- upgradeRes{ws: wsC, err: uErr}
+	}()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	req := "GET /ws HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := c.Write([]byte(req)); err != nil {
+		_ = c.Close()
+		t.Fatalf("write upgrade req: %v", err)
+	}
+	cbr := bufio.NewReaderSize(c, 8192)
+	resp, err := http.ReadResponse(cbr, nil)
+	if err != nil || resp.StatusCode != 101 {
+		_ = c.Close()
+		t.Fatalf("upgrade response failed: err=%v status=%v", err, resp)
+	}
+
+	res := <-ch
+	if res.err != nil {
+		_ = c.Close()
+		t.Fatalf("server UpgradeWebSocket failed: %v", res.err)
+	}
+	wc := res.ws.(*wsConn)
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = wc.Close()
+	})
+	return c, cbr, wc
+}
+
+// 1. 客户端发送 128 KiB (131072B, lenCode == 127) 带掩码二进制帧，端到端流式解掩码与回显成功，不触发 errWSFrameLarge
+func TestWSLarge128KiBMaskedFrameEndToEnd(t *testing.T) {
+	echoTCP := startEchoTCP(t)
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	defer guard.Close()
+
+	testUUID := "a5e18239-6523-446f-b258-2e06180632a7"
+	vh, err := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsCfg := &WSConfig{Path: "/vless-ws"}
+	handler := func(ctx context.Context, c net.Conn) {
+		br := bufio.NewReaderSize(c, 8192)
+		wsC, uErr := UpgradeWebSocket(c, br, wsCfg)
+		if uErr != nil {
+			return
+		}
+		defer wsC.Close()
+		vh.handle(ctx, wsC)
+	}
+	srv := startServer(t, handler, lim)
+
+	c, err := net.Dial("tcp", srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+
+	req := "GET /vless-ws HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := c.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReaderSize(c, 16384)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 101 {
+		t.Fatalf("ws upgrade failed: err=%v, status=%v", err, resp)
+	}
+
+	// 构造 VLESS 头部 + 128 KiB 随机负载，封装进单个 lenCode == 127 的 131098B WS 二进制帧（或先发头部再发纯 128 KiB 帧）
+	uBytes, _ := parseUUID(testUUID)
+	h, pStr, _ := net.SplitHostPort(echoTCP)
+	var pn int
+	for _, ch := range pStr {
+		pn = pn*10 + int(ch-'0')
+	}
+	var portB [2]byte
+	binary.BigEndian.PutUint16(portB[:], uint16(pn))
+
+	var vlessHdr []byte
+	vlessHdr = append(vlessHdr, 0x00)
+	vlessHdr = append(vlessHdr, uBytes[:]...)
+	vlessHdr = append(vlessHdr, 0x00, 0x01)
+	vlessHdr = append(vlessHdr, portB[:]...)
+	vlessHdr = append(vlessHdr, 0x01)
+	vlessHdr = append(vlessHdr, net.ParseIP(h).To4()...)
+
+	if _, err := c.Write(buildMaskedWSFrame(0x02, vlessHdr, [4]byte{0x11, 0x22, 0x33, 0x44})); err != nil {
+		t.Fatalf("write vless header frame: %v", err)
+	}
+
+	const payloadSize = 128 * 1024 // 131072 bytes (lenCode == 127)
+	bigPayload := make([]byte, payloadSize)
+	if _, err := rand.Read(bigPayload); err != nil {
+		t.Fatal(err)
+	}
+	mask := [4]byte{0xAA, 0x55, 0xF0, 0x0F}
+	frame128K := buildMaskedWSFrame(0x02, bigPayload, mask)
+	if frame128K[1] != (0x80 | 127) {
+		t.Fatalf("expected lenCode=127 header byte 0xFF, got 0x%02x", frame128K[1])
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, wErr := c.Write(frame128K)
+		errCh <- wErr
+	}()
+
+	// 读取服务端返回的 2B VLESS 响应头 + 128 KiB 回显数据（服务端可能拆分为多个 <=65535B WS 帧返回）
+	wantTotal := 2 + payloadSize
+	var got bytes.Buffer
+	got.Grow(wantTotal)
+	for got.Len() < wantTotal {
+		op, chunk, rErr := readServerWSFrame(br)
+		if rErr != nil {
+			t.Fatalf("read echoed ws frame after %d/%d bytes: %v", got.Len(), wantTotal, rErr)
+		}
+		if op == 0x09 {
+			continue
+		}
+		if op != 0x02 {
+			t.Fatalf("unexpected opcode 0x%02x", op)
+		}
+		got.Write(chunk)
+	}
+
+	if wErr := <-errCh; wErr != nil {
+		t.Fatalf("client write 128KiB frame failed: %v", wErr)
+	}
+
+	all := got.Bytes()
+	if all[0] != 0x00 || all[1] != 0x00 {
+		t.Fatalf("invalid vless response header: %v", all[:2])
+	}
+	if !bytes.Equal(all[2:], bigPayload) {
+		t.Fatalf("128KiB echoed payload mismatch")
+	}
+
+	// 同时用非对齐小缓冲区 (1003B) 直接验证跨多次 Read 调用的流式解掩码正确性
+	rawClient, _, serverWS := dialUpgradedWSPair(t, nil)
+	go func() {
+		_, _ = rawClient.Write(frame128K)
+	}()
+	var streamed bytes.Buffer
+	smallBuf := make([]byte, 1003) // 故意取非 4 倍数验证 frameMaskPos 跨次推进
+	for streamed.Len() < payloadSize {
+		n, rErr := serverWS.Read(smallBuf)
+		if rErr != nil {
+			t.Fatalf("streaming small-buf read failed at %d: %v", streamed.Len(), rErr)
+		}
+		streamed.Write(smallBuf[:n])
+	}
+	if !bytes.Equal(streamed.Bytes(), bigPayload) {
+		t.Fatalf("streaming small-buffer unmask mismatch")
+	}
+}
+
+// 2. 畸形超大长度帧 lenCode == 127 (0xFFFFFFFFFFFFFFFF 及最高位为 1 的负溢出帧) 返回干净错误且绝不 panic
+func TestWSMalformedLen127OverflowNoPanic(t *testing.T) {
+	cases := []struct {
+		name   string
+		lenU64 uint64
+	}{
+		{name: "all_ones_max_uint64", lenU64: 0xFFFFFFFFFFFFFFFF},
+		{name: "msb_set_int64_min", lenU64: 0x8000000000000000},
+		{name: "exceeds_default_16MiB", lenU64: (16 << 20) + 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawClient, _, serverWS := dialUpgradedWSPair(t, nil)
+			var rawFrame [14]byte
+			rawFrame[0] = 0x82
+			rawFrame[1] = 0x80 | 127
+			binary.BigEndian.PutUint64(rawFrame[2:10], tc.lenU64)
+			rawFrame[10] = 0x01
+			rawFrame[11] = 0x02
+			rawFrame[12] = 0x03
+			rawFrame[13] = 0x04
+
+			if _, err := rawClient.Write(rawFrame[:]); err != nil {
+				t.Fatalf("write malformed frame: %v", err)
+			}
+
+			buf := make([]byte, 1024)
+			n, err := serverWS.Read(buf)
+			if n != 0 || !errors.Is(err, errWSFrameLarge) {
+				t.Fatalf("expected (0, errWSFrameLarge), got (%d, %v)", n, err)
+			}
+		})
+	}
+}
+
+// 3. 空负载二进制帧 (payloadLen == 0) 后紧跟真实数据帧，绝不返回违反 io.Reader 契约的 (0, nil)
+func TestWSEmptyFrameFollowedByRealFrame(t *testing.T) {
+	rawClient, _, serverWS := dialUpgradedWSPair(t, nil)
+
+	emptyBin := buildMaskedWSFrame(0x02, nil, [4]byte{0xde, 0xad, 0xbe, 0xef})
+	emptyCont := buildMaskedWSFrame(0x00, []byte{}, [4]byte{0x01, 0x02, 0x03, 0x04})
+	want := []byte("real-payload-after-empty-frames")
+	realFrame := buildMaskedWSFrame(0x02, want, [4]byte{0x99, 0x88, 0x77, 0x66})
+
+	combined := append(append(emptyBin, emptyCont...), realFrame...)
+	if _, err := rawClient.Write(combined); err != nil {
+		t.Fatalf("write frames: %v", err)
+	}
+
+	buf := make([]byte, 128)
+	n, err := serverWS.Read(buf)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n == 0 {
+		t.Fatalf("io.Reader contract violated: Read returned (0, nil)")
+	}
+	if !bytes.Equal(buf[:n], want) {
+		t.Fatalf("got %q, want %q", buf[:n], want)
+	}
+}
+
+// 4. 交错 Ping 控制帧更新 LastActiveNano() 并立即回发 Pong，且 wsConn.Close() 干净停止后台 pingLoop
+func TestWSPingPongUpdatesLastActiveAndCloseStopsPingLoop(t *testing.T) {
+	rawClient, clientBR, serverWS := dialUpgradedWSPair(t, nil)
+	_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+
+	before := serverWS.LastActiveNano()
+	if before <= 0 {
+		t.Fatalf("expected initial LastActiveNano > 0, got %d", before)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	pingPayload := []byte("keepalive-check")
+	pingFrame := buildMaskedWSFrame(0x09, pingPayload, [4]byte{0x12, 0x34, 0x56, 0x78})
+	dataPayload := []byte("app-stream-bytes")
+	dataFrame := buildMaskedWSFrame(0x02, dataPayload, [4]byte{0x87, 0x65, 0x43, 0x21})
+
+	if _, err := rawClient.Write(append(pingFrame, dataFrame...)); err != nil {
+		t.Fatalf("write ping+data: %v", err)
+	}
+
+	readBuf := make([]byte, 64)
+	n, err := serverWS.Read(readBuf)
+	if err != nil {
+		t.Fatalf("serverWS.Read failed: %v", err)
+	}
+	if !bytes.Equal(readBuf[:n], dataPayload) {
+		t.Fatalf("got data %q, want %q", readBuf[:n], dataPayload)
+	}
+
+	after := serverWS.LastActiveNano()
+	if after <= before {
+		t.Fatalf("expected LastActiveNano to advance: before=%d after=%d", before, after)
+	}
+
+	// 验证客户端收到精确回显的 Pong 帧 (0x0A)
+	op, pongData, err := readServerWSFrame(clientBR)
+	if err != nil {
+		t.Fatalf("read server pong failed: %v", err)
+	}
+	if op != 0x0A || !bytes.Equal(pongData, pingPayload) {
+		t.Fatalf("expected pong (0x0A, %q), got (0x%02x, %q)", pingPayload, op, pongData)
+	}
+
+	// 验证后台 pingLoop 正在运行，且调用 serverWS.Close() 后立即无泄漏退出
+	select {
+	case <-serverWS.pingDone:
+		t.Fatalf("pingLoop exited prematurely before Close()")
+	default:
+	}
+
+	if err := serverWS.Close(); err != nil {
+		t.Fatalf("serverWS.Close() failed: %v", err)
+	}
+
+	select {
+	case <-serverWS.pingDone:
+	case <-time.After(time.Second):
+		t.Fatalf("pingLoop did not stop promptly after wsConn.Close()")
+	}
+
+	// 额外验证空闲阈值到达时 runPingLoop 主动下发 0x09 Ping 帧
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	wc := &wsConn{
+		Conn:     c1,
+		r:        bufio.NewReader(c1),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	wc.lastActive.Store(time.Now().Add(-30 * time.Second).UnixNano())
+	go wc.runPingLoop(15*time.Millisecond, 10*time.Millisecond)
+
+	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+	pingOp, srvPingPayload, err := readServerWSFrame(c2)
+	if err != nil {
+		t.Fatalf("expected server keepalive ping frame, got err: %v", err)
+	}
+	if pingOp != 0x09 || len(srvPingPayload) != 0 {
+		t.Fatalf("expected empty ping (0x09), got op=0x%02x len=%d", pingOp, len(srvPingPayload))
+	}
+	_ = wc.Close()
+	select {
+	case <-wc.pingDone:
+	case <-time.After(time.Second):
+		t.Fatalf("custom pingLoop did not exit on Close()")
+	}
+}
+
+// 5. extractRealClientIP 仅信任回环/内网/链路本地及 Cloudflare 官方 CIDR，忽略不可信公网 IP 8.8.8.8 伪造的 CF-Connecting-IP
+func TestWSExtractRealClientIPSpoofProtection(t *testing.T) {
+	makeReq := func(hdrs map[string]string) *http.Request {
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(
+			"GET /ws HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range hdrs {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+
+	// 来自 127.0.0.1（本地 Nginx/Caddy 反代）：信任 CF-Connecting-IP
+	reqLoopback := makeReq(map[string]string{"CF-Connecting-IP": "198.51.100.42"})
+	gotLoopback := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqLoopback)
+	if gotLoopback == nil || gotLoopback.String() != "198.51.100.42" {
+		t.Fatalf("from 127.0.0.1: expected 198.51.100.42, got %v", gotLoopback)
+	}
+
+	// 来自 172.68.1.1（Cloudflare 官方 CIDR 172.64.0.0/13）：信任 CF-Connecting-IP
+	reqCF := makeReq(map[string]string{"CF-Connecting-IP": "203.0.113.77"})
+	gotCF := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("172.68.1.1"), Port: 443}, reqCF)
+	if gotCF == nil || gotCF.String() != "203.0.113.77" {
+		t.Fatalf("from Cloudflare 172.68.1.1: expected 203.0.113.77, got %v", gotCF)
+	}
+
+	// 来自 Cloudflare IPv6 (2606:4700::1)：信任 CF-Connecting-IP
+	reqCF6 := makeReq(map[string]string{"CF-Connecting-IP": "203.0.113.88"})
+	gotCF6 := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("2606:4700::1"), Port: 443}, reqCF6)
+	if gotCF6 == nil || gotCF6.String() != "203.0.113.88" {
+		t.Fatalf("from Cloudflare IPv6 2606:4700::1: expected 203.0.113.88, got %v", gotCF6)
+	}
+
+	// 来自不可信公网 IP 8.8.8.8：伪造的 CF-Connecting-IP / X-Real-IP / X-Forwarded-For 必须一律忽略（返回 nil）
+	reqSpoof := makeReq(map[string]string{
+		"CF-Connecting-IP": "198.51.100.99",
+		"X-Real-IP":        "198.51.100.99",
+		"X-Forwarded-For":  "198.51.100.99, 1.1.1.1",
+	})
+	gotSpoof := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 60000}, reqSpoof)
+	if gotSpoof != nil {
+		t.Fatalf("from untrusted public IP 8.8.8.8: expected nil, got %v", gotSpoof)
+	}
+}
