@@ -2,10 +2,10 @@ name: Build & Release
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -35,10 +35,15 @@ jobs:
       - name: Build Binaries & Checksums
         run: |
           mkdir -p dist
+          # Linux AMD64
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-linux-amd64 .
+          # Linux ARM64
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-linux-arm64 .
+          # macOS Apple Silicon
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-darwin-arm64 .
+          # Windows AMD64
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mproxy-windows-amd64.exe .
+          # SHA256 Checksums
           (cd dist && sha256sum mproxy-* > sha256sums.txt)
 
       - name: Prepare Release Tag Metadata
@@ -49,8 +54,8 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "title=Release ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git config [invalid URL] "github-actions[bot]"
+            git config [invalid URL] "41898282+github-actions[bot]@users.[invalid URL]"
             git tag -f latest-build "${GITHUB_SHA}"
             git push origin refs/tags/latest-build --force
             SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
