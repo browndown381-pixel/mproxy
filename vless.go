@@ -214,14 +214,20 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 	// 认证通过：将客户端 IP 加入动态信任白名单，免疫后续误封
 	h.guard.AuthSuccess(ip)
 
-	// 3. 读取附加数据流 (Addons)
+	// 3. 读取附加数据流 (Addons) 并解析 Flow (如 xtls-rprx-vision)
 	addonLen, err := br.ReadByte()
 	if err != nil {
 		return
 	}
+	var flow string
 	if addonLen > 0 {
 		addonBuf := make([]byte, addonLen)
 		if _, err := io.ReadFull(br, addonBuf); err != nil {
+			return
+		}
+		flow = parseVLESSAddonsFlow(addonBuf)
+		if flow != "" && flow != visionFlow {
+			slog.Debug("vless unsupported flow", "flow", flow)
 			return
 		}
 	}
@@ -233,16 +239,24 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 	}
 
 	if cmd == 0x03 {
+		_ = c.SetDeadline(time.Time{})
+		if flow == visionFlow {
+			vc := newVisionConn(&bufConn{Conn: c, r: br}, reqUUID, true)
+			h.handleVLESSXUDP(ctx, vc, vc)
+			return
+		}
 		// Mux.Cool / XUDP 模式：请求头不含单目标地址，直接发送响应头后进入多路复用帧循环
 		if _, err := c.Write([]byte{0x00, 0x00}); err != nil {
 			return
 		}
-		_ = c.SetDeadline(time.Time{})
 		h.handleVLESSXUDP(ctx, c, br)
 		return
 	}
 
 	if cmd != 0x01 && cmd != 0x02 {
+		return
+	}
+	if flow == visionFlow && cmd != 0x01 {
 		return
 	}
 
@@ -252,7 +266,22 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 		return
 	}
 
-	// 6. 发送 VLESS 响应头: [Version 0x00] [Addons Len 0x00]
+	// XTLS-Vision 模式：先拨号上游，再由首帧 Vision 写出合并携带 [0x00, 0x00] + userUUID，消除 2B 微小 TLS Record 特征
+	if flow == visionFlow {
+		_ = c.SetDeadline(time.Time{})
+		dctx, cancel := context.WithTimeout(ctx, h.lim.HandshakeTimeout.Duration)
+		up, err := h.out.Dial(dctx, dstHost, dstPort)
+		cancel()
+		if err != nil {
+			slog.Debug("vless vision tcp dial failed", "dst", hostPort(dstHost, dstPort), "err", err)
+			return
+		}
+		vc := newVisionConn(&bufConn{Conn: c, r: br}, reqUUID, true)
+		relay(vc, up, h.lim.IdleTimeout.Duration)
+		return
+	}
+
+	// 6. 发送传统 VLESS 响应头: [Version 0x00] [Addons Len 0x00]
 	if _, err := c.Write([]byte{0x00, 0x00}); err != nil {
 		return
 	}
@@ -361,7 +390,7 @@ func (h *vlessHandler) handleVLESSUDP(ctx context.Context, c net.Conn, br *bufio
 			return
 		}
 
-		_ = h.udpMgr.SendPacket(clientKey, initHost, initPort, payload, func(respHost string, respPort int, respPayload []byte) error {
+		err := h.udpMgr.SendPacket(clientKey, initHost, initPort, payload, func(respHost string, respPort int, respPayload []byte) error {
 			if len(respPayload) > 65535 {
 				return nil
 			}
@@ -378,11 +407,14 @@ func (h *vlessHandler) handleVLESSUDP(ctx context.Context, c net.Conn, br *bufio
 			}
 			return err
 		})
+		if err != nil && initPort == 443 {
+			return
+		}
 	}
 }
 
 // handleVLESSXUDP 支持 Xray / sing-box / Clash.Meta 的 XUDP (cmd=0x03) 多路复用 UDP 转发
-func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufio.Reader) {
+func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Reader) {
 	if h.udpMgr == nil {
 		return
 	}
@@ -405,7 +437,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
 		var metaLenBytes [2]byte
-		if _, err := io.ReadFull(br, metaLenBytes[:]); err != nil {
+		if _, err := io.ReadFull(r, metaLenBytes[:]); err != nil {
 			return
 		}
 		metaLen := int(binary.BigEndian.Uint16(metaLenBytes[:]))
@@ -414,7 +446,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 		}
 
 		meta := make([]byte, metaLen)
-		if _, err := io.ReadFull(br, meta); err != nil {
+		if _, err := io.ReadFull(r, meta); err != nil {
 			return
 		}
 
@@ -434,13 +466,13 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 		var payload []byte
 		if opt&0x01 != 0 {
 			var plenBytes [2]byte
-			if _, err := io.ReadFull(br, plenBytes[:]); err != nil {
+			if _, err := io.ReadFull(r, plenBytes[:]); err != nil {
 				return
 			}
 			plen := int(binary.BigEndian.Uint16(plenBytes[:]))
 			if plen > 0 {
 				payload = make([]byte, plen)
-				if _, err := io.ReadFull(br, payload); err != nil {
+				if _, err := io.ReadFull(r, payload); err != nil {
 					return
 				}
 			}
@@ -470,7 +502,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 		}
 
 		sID := sessID
-		_ = h.udpMgr.SendPacket(key, dst.host, dst.port, payload, func(respHost string, respPort int, respPayload []byte) error {
+		err := h.udpMgr.SendPacket(key, dst.host, dst.port, payload, func(respHost string, respPort int, respPayload []byte) error {
 			if len(respPayload) > 65535 {
 				return nil
 			}
@@ -497,5 +529,22 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 			}
 			return err
 		})
+		if err != nil && dst.port == 443 {
+			h.udpMgr.RemoveSession(key)
+			delete(sessKeys, sessID)
+			delete(targets, sessID)
+
+			endFrame := [6]byte{0x00, 0x04, byte(sID >> 8), byte(sID), 0x03, 0x00}
+			writeMu.Lock()
+			_ = c.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+			_, wErr := c.Write(endFrame[:])
+			if wErr == nil {
+				_ = c.SetWriteDeadline(time.Time{})
+			}
+			writeMu.Unlock()
+			if wErr != nil {
+				return
+			}
+		}
 	}
 }
