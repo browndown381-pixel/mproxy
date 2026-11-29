@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"flag"
@@ -121,6 +122,24 @@ func run(ctx context.Context, cfg *Config) error {
 	var udpListeners []*net.UDPConn
 	var quicListeners []*quic.Listener
 
+	closeListeners := func() {
+		for _, s := range servers {
+			_ = s.ln.Close()
+		}
+		for _, u := range udpListeners {
+			_ = u.Close()
+		}
+		for _, qln := range quicListeners {
+			_ = qln.Close()
+		}
+	}
+	started := false
+	defer func() {
+		if !started {
+			closeListeners()
+		}
+	}()
+
 	// 全局证书探测：供未显式配置 TLS 的 WebSocket 监听器（如 8080 端口）自动提供 TLS(WSS) + 明文(WS) 双栈兼容
 	var globalWSTLSCfg *tls.Config
 	if gTLS := findGlobalTLS(cfg); gTLS != nil {
@@ -209,6 +228,7 @@ func run(ctx context.Context, cfg *Config) error {
 				if err != nil {
 					return
 				}
+				defer wsConn.Close()
 				_ = c.SetReadDeadline(time.Time{})
 				upstreamHandler(ctx, wsConn)
 			}
@@ -290,13 +310,13 @@ func run(ctx context.Context, cfg *Config) error {
 		lcfg := net.ListenConfig{KeepAlive: 30 * time.Second}
 		ln, err := lcfg.Listen(ctx, "tcp", lc.Listen)
 		if err != nil {
-			slog.Error("listen tcp failed, skipping listener", "type", lc.Type, "addr", lc.Listen, "err", err)
-			continue
+			return fmt.Errorf("listen tcp %s (%s): %w", lc.Listen, lc.Type, err)
 		}
 		slog.Info("listening tcp", "type", lc.Type, "addr", ln.Addr())
 		servers = append(servers, &Server{name: lc.Type + "@" + lc.Listen, ln: ln, guard: guard, h: h, wg: &wg})
 	}
 
+	started = true
 	for _, s := range servers {
 		go s.Serve(ctx)
 	}
@@ -324,7 +344,7 @@ func run(ctx context.Context, cfg *Config) error {
 				if token == "" {
 					token = r.Header.Get("X-Sub-Token")
 				}
-				if token != cfg.SubToken {
+				if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.SubToken)) != 1 {
 					http.Error(w, "Unauthorized: invalid sub token", http.StatusUnauthorized)
 					return
 				}
@@ -349,15 +369,7 @@ func run(ctx context.Context, cfg *Config) error {
 
 	<-ctx.Done()
 	slog.Info("shutting down: closing listeners, draining active connections", "grace", cfg.Limits.ShutdownGrace.Duration)
-	for _, s := range servers {
-		_ = s.ln.Close()
-	}
-	for _, u := range udpListeners {
-		_ = u.Close()
-	}
-	for _, qln := range quicListeners {
-		_ = qln.Close()
-	}
+	closeListeners()
 	if ms != nil {
 		_ = ms.Close()
 	}

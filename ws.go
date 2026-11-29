@@ -83,12 +83,16 @@ type WSConfig struct {
 // wsConn 将底层 TCP/TLS 流包装为全双工 WebSocket 二进制帧流，实现完整 net.Conn + closeWriter + lastActiveProvider 接口
 type wsConn struct {
 	net.Conn
-	r           *bufio.Reader
-	remoteAddr  net.Addr
-	readLeft    []byte
-	wmu         sync.Mutex
-	closedWrite bool
-	maxLen      int
+	r             *bufio.Reader
+	remoteAddr    net.Addr
+	readLeft      []byte
+	wmu           sync.Mutex
+	dmu           sync.Mutex
+	writeDeadline time.Time
+	deadlineGen   uint64
+	inCtrlWrite   bool
+	closedWrite   bool
+	maxLen        int
 
 	// 流式零分配数据帧读取状态
 	frameRemain  int64
@@ -123,6 +127,32 @@ func (c *wsConn) stopPing() {
 			close(c.closed)
 		}
 	})
+}
+
+func (c *wsConn) SetWriteDeadline(t time.Time) error {
+	c.dmu.Lock()
+	c.writeDeadline = t
+	c.deadlineGen++
+	if c.inCtrlWrite && (t.IsZero() || t.After(time.Now())) {
+		c.dmu.Unlock()
+		return nil
+	}
+	err := c.Conn.SetWriteDeadline(t)
+	c.dmu.Unlock()
+	return err
+}
+
+func (c *wsConn) SetDeadline(t time.Time) error {
+	c.dmu.Lock()
+	c.writeDeadline = t
+	c.deadlineGen++
+	if c.inCtrlWrite && (t.IsZero() || t.After(time.Now())) {
+		c.dmu.Unlock()
+		return c.Conn.SetReadDeadline(t)
+	}
+	err := c.Conn.SetDeadline(t)
+	c.dmu.Unlock()
+	return err
 }
 
 func (c *wsConn) Close() error {
@@ -395,11 +425,24 @@ func (c *wsConn) writeControlFrame(opcode byte, data []byte) error {
 	frame[0] = 0x80 | (opcode & 0x0F)
 	frame[1] = byte(len(data) & 0x7F)
 	n := copy(frame[2:], data)
+
+	c.dmu.Lock()
+	c.inCtrlWrite = true
+	gen := c.deadlineGen
 	_ = c.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	c.dmu.Unlock()
+
 	_, err := c.Conn.Write(frame[:2+n])
-	if err == nil {
+
+	c.dmu.Lock()
+	c.inCtrlWrite = false
+	if err == nil && c.deadlineGen == gen && (c.writeDeadline.IsZero() || !c.writeDeadline.After(time.Now())) {
+		c.writeDeadline = time.Time{}
 		_ = c.Conn.SetWriteDeadline(time.Time{})
+	} else {
+		_ = c.Conn.SetWriteDeadline(c.writeDeadline)
 	}
+	c.dmu.Unlock()
 	return err
 }
 
@@ -482,27 +525,28 @@ func UpgradeWebSocketWithRequest(raw net.Conn, br *bufio.Reader, req *http.Reque
 	}
 
 	// 4.5 支持 Xray / v2rayN / sing-box 的 WebSocket 0-RTT Early Data (?ed=2048)
+	// 仅当 Base64 解码结果长度 >= 18B（VLESS >= 26B / Trojan >= 58B）或显式携带 ?ed= 参数时视作 0-RTT 首包，
+	// 避免 "chat" / "binary" / "trojan" 等普通短子协议名被误解码为二进制数据注入代理流
 	var earlyData []byte
 	var echoProtocol string
 	if protoHdr := req.Header.Get("Sec-WebSocket-Protocol"); protoHdr != "" {
+		hasEDQuery := req.URL != nil && req.URL.Query().Get("ed") != ""
 		for _, part := range strings.Split(protoHdr, ",") {
 			token := strings.TrimSpace(part)
 			if token == "" {
 				continue
 			}
-			if decoded, err := base64.RawURLEncoding.DecodeString(token); err == nil && len(decoded) > 0 {
-				earlyData = decoded
-				echoProtocol = token
-				break
-			} else if decoded, err := base64.URLEncoding.DecodeString(token); err == nil && len(decoded) > 0 {
-				earlyData = decoded
-				echoProtocol = token
-				break
-			} else if decoded, err := base64.StdEncoding.DecodeString(token); err == nil && len(decoded) > 0 {
-				earlyData = decoded
-				echoProtocol = token
-				break
-			} else if decoded, err := base64.RawStdEncoding.DecodeString(token); err == nil && len(decoded) > 0 {
+			var decoded []byte
+			if d, err := base64.RawURLEncoding.DecodeString(token); err == nil {
+				decoded = d
+			} else if d, err := base64.URLEncoding.DecodeString(token); err == nil {
+				decoded = d
+			} else if d, err := base64.StdEncoding.DecodeString(token); err == nil {
+				decoded = d
+			} else if d, err := base64.RawStdEncoding.DecodeString(token); err == nil {
+				decoded = d
+			}
+			if len(decoded) >= 18 || (hasEDQuery && len(decoded) > 0) {
 				earlyData = decoded
 				echoProtocol = token
 				break

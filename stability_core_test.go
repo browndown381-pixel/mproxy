@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -654,4 +657,352 @@ func TestRelayClearsWriteDeadlineAfterWrite(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("relay did not exit cleanly")
 	}
+}
+
+// 7. Outbound singleflight coalesces concurrent DNS lookups for the same host and isolates per-caller ctx cancellation.
+func TestOutboundDNSSingleflightCoalescing(t *testing.T) {
+	out := newOut(t)
+
+	var calls atomic.Int32
+	var sharedCtxCanceled atomic.Bool
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	out.lookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			if ctx.Err() != nil {
+				sharedCtxCanceled.Store(true)
+				return nil, ctx.Err()
+			}
+			return []net.IP{net.ParseIP("127.0.0.1").To4()}, nil
+		case <-ctx.Done():
+			sharedCtxCanceled.Store(true)
+			return nil, ctx.Err()
+		}
+	}
+
+	const host = "singleflight.example.test"
+	const waiters = 29
+
+	// Launch caller 0 whose context will be canceled mid-flight.
+	cancelCtx, cancel0 := context.WithCancel(context.Background())
+	err0Ch := make(chan error, 1)
+	go func() {
+		_, err := out.ResolveTarget(cancelCtx, host)
+		err0Ch <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("shared DNS lookup did not start")
+	}
+
+	// Launch 29 more concurrent callers for the same domain.
+	type res struct {
+		ips []net.IP
+		err error
+	}
+	resCh := make(chan res, waiters)
+	var joinWG sync.WaitGroup
+	joinWG.Add(waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			joinWG.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ips, err := out.ResolveTarget(ctx, host)
+			resCh <- res{ips: ips, err: err}
+		}()
+	}
+	joinWG.Wait()
+	time.Sleep(20 * time.Millisecond)
+
+	// Canceling caller 0 must return context.Canceled immediately without aborting the shared lookup.
+	cancel0()
+	select {
+	case err0 := <-err0Ch:
+		if !errors.Is(err0, context.Canceled) {
+			t.Fatalf("caller 0: expected context.Canceled, got %v", err0)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("caller 0 did not return promptly after context cancel")
+	}
+
+	// Allow the shared lookup to finish; all 29 other callers must succeed from the single upstream query.
+	close(release)
+	for i := 0; i < waiters; i++ {
+		r := <-resCh
+		if r.err != nil || len(r.ips) != 1 || !r.ips[0].Equal(net.ParseIP("127.0.0.1")) {
+			t.Fatalf("waiter %d failed: ips=%v err=%v", i, r.ips, r.err)
+		}
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream lookup for 30 concurrent callers, got %d", got)
+	}
+	if sharedCtxCanceled.Load() {
+		t.Fatal("shared lookup context was canceled when a single caller canceled")
+	}
+
+	// Subsequent call hits dnsCache with 0 additional upstream queries.
+	ips, err := out.ResolveTarget(context.Background(), host)
+	if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("cached ResolveTarget failed: ips=%v err=%v", ips, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected cache hit without new lookup, got %d lookups", got)
+	}
+
+	// Pre-canceled Dial must return early without issuing DNS lookup or fallback DialContext.
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if c, err := out.Dial(preCanceled, "never-lookup.example.test", 80); !errors.Is(err, context.Canceled) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("expected context.Canceled on pre-canceled Dial, got %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("pre-canceled Dial triggered unexpected lookup: got %d", got)
+	}
+
+	// Mid-ResolveTarget ctx cancellation in Dial must return early without retrying uncached DialContext.
+	midRelease := make(chan struct{})
+	defer close(midRelease)
+	out.lookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
+		select {
+		case <-midRelease:
+			return []net.IP{net.ParseIP("127.0.0.1").To4()}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	midCtx, midCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer midCancel()
+	startMid := time.Now()
+	c, err := out.Dial(midCtx, "mid-cancel.example.test", 80)
+	if c != nil {
+		_ = c.Close()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on canceled Dial, got %v", err)
+	}
+	if elapsed := time.Since(startMid); elapsed > 500*time.Millisecond {
+		t.Fatalf("canceled Dial did not return early (took %v)", elapsed)
+	}
+}
+
+// 8. Outbound.Dial promotes a working secondary IP to index 0 in dnsCache (without mutating prior slices)
+// so subsequent dials connect immediately without hitting the dead primary IP again.
+func TestOutboundDialPromotesSecondaryIP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	livePort := ln.Addr().(*net.TCPAddr).Port
+
+	out := newOut(t)
+	deadIP := net.ParseIP("127.0.0.2").To4()
+	liveIP := net.ParseIP("127.0.0.1").To4()
+	const host = "failover.example.test"
+
+	var deadAttempts, liveAttempts atomic.Int32
+	out.d.Control = func(_, address string, _ syscall.RawConn) error {
+		h, _, sErr := net.SplitHostPort(address)
+		if sErr != nil {
+			return sErr
+		}
+		if h == deadIP.String() {
+			deadAttempts.Add(1)
+			time.Sleep(150 * time.Millisecond)
+			return errors.New("simulated dead primary IP")
+		}
+		if h == liveIP.String() {
+			liveAttempts.Add(1)
+		}
+		return nil
+	}
+
+	origSlice := []net.IP{deadIP, liveIP}
+	out.dnsMu.Lock()
+	out.dnsCache[host] = dnsEntry{
+		ips:       origSlice,
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	out.dnsMu.Unlock()
+
+	// First dial fails on deadIP (index 0) and succeeds on liveIP (index 1) -> must promote liveIP to index 0.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	c1, err := out.Dial(ctx1, host, livePort)
+	if err != nil {
+		t.Fatalf("first Dial failover failed: %v", err)
+	}
+	_ = c1.Close()
+
+	if deadAttempts.Load() != 1 || liveAttempts.Load() != 1 {
+		t.Fatalf("expected 1 dead attempt + 1 live attempt on first Dial, got dead=%d live=%d", deadAttempts.Load(), liveAttempts.Load())
+	}
+
+	// Original slice seen by concurrent readers must NOT have been mutated in place.
+	if !origSlice[0].Equal(deadIP) || !origSlice[1].Equal(liveIP) {
+		t.Fatalf("promoteCachedIP mutated original slice in place: got %v", origSlice)
+	}
+
+	out.dnsMu.RLock()
+	cached := out.dnsCache[host]
+	out.dnsMu.RUnlock()
+	if len(cached.ips) != 2 || !cached.ips[0].Equal(liveIP) || !cached.ips[1].Equal(deadIP) {
+		t.Fatalf("expected promoted order [%v, %v], got %v", liveIP, deadIP, cached.ips)
+	}
+
+	// Second dial must immediately connect via promoted index 0 without touching deadIP or stalling.
+	startSecond := time.Now()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	c2, err := out.Dial(ctx2, host, livePort)
+	if err != nil {
+		t.Fatalf("second Dial after promotion failed: %v", err)
+	}
+	_ = c2.Close()
+	if deadAttempts.Load() != 1 || liveAttempts.Load() != 2 {
+		t.Fatalf("second Dial should skip deadIP and dial liveIP directly: dead=%d live=%d", deadAttempts.Load(), liveAttempts.Load())
+	}
+	if elapsed := time.Since(startSecond); elapsed >= 100*time.Millisecond {
+		t.Fatalf("second Dial stalled for %v despite secondary IP promotion (want <100ms)", elapsed)
+	}
+}
+
+type countingDeadlineConn struct {
+	*net.TCPConn
+	readDeadlines  atomic.Int64
+	writeDeadlines atomic.Int64
+}
+
+func (c *countingDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.readDeadlines.Add(1)
+	return c.TCPConn.SetReadDeadline(t)
+}
+
+func (c *countingDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadlines.Add(1)
+	return c.TCPConn.SetWriteDeadline(t)
+}
+
+// 9. relay throttles SetReadDeadline and SetWriteDeadline instead of calling them on every chunk.
+func TestRelayThrottlesDeadlineCalls(t *testing.T) {
+	clientSide, proxyClientRaw := tcpPair(t)
+	proxyUpRaw, serverSide := tcpPair(t)
+
+	cntClient := &countingDeadlineConn{TCPConn: proxyClientRaw}
+	cntUp := &countingDeadlineConn{TCPConn: proxyUpRaw}
+
+	relayDone := make(chan struct{})
+	go func() {
+		relay(cntClient, cntUp, 5*time.Second)
+		close(relayDone)
+	}()
+
+	const chunks = 200
+	const chunkSize = 16 * 1024
+	payload := bytes.Repeat([]byte("R"), chunkSize)
+
+	writeErr := make(chan error, 1)
+	go func() {
+		for i := 0; i < chunks; i++ {
+			if _, err := clientSide.Write(payload); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+		_ = clientSide.CloseWrite()
+		writeErr <- nil
+	}()
+
+	nRead, err := io.Copy(io.Discard, serverSide)
+	if err != nil {
+		t.Fatalf("server drain failed: %v", err)
+	}
+	if werr := <-writeErr; werr != nil {
+		t.Fatalf("client write failed: %v", werr)
+	}
+	if nRead != chunks*chunkSize {
+		t.Fatalf("byte count mismatch: got %d, want %d", nRead, chunks*chunkSize)
+	}
+	_ = serverSide.CloseWrite()
+	_ = clientSide.Close()
+	_ = serverSide.Close()
+
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay did not exit cleanly")
+	}
+
+	rdCalls := cntClient.readDeadlines.Load()
+	wdCalls := cntUp.writeDeadlines.Load()
+	if rdCalls > 15 {
+		t.Fatalf("expected throttled SetReadDeadline calls (<=15 for 200 chunks), got %d", rdCalls)
+	}
+	if wdCalls > 15 {
+		t.Fatalf("expected throttled SetWriteDeadline calls (<=15 for 200 chunks), got %d", wdCalls)
+	}
+}
+
+// 10. run() fails fast on TCP listener bind conflict and cleans up previously opened listeners.
+func TestRunFailsFastOnTCPBindConflict(t *testing.T) {
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busyLn.Close()
+
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeAddr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	cfg := &Config{
+		LogLevel: "error",
+		Limits:   testLimits(),
+		Outbound: OutboundConfig{DialTimeout: Duration{2 * time.Second}},
+		Listeners: []ListenerConfig{
+			{Type: "socks5", Listen: freeAddr},
+			{Type: "socks5", Listen: busyLn.Addr().String()},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err = run(ctx, cfg)
+	if err == nil || !strings.Contains(err.Error(), "listen tcp") {
+		t.Fatalf("expected run() to fail fast with listen tcp error, got %v", err)
+	}
+
+	// Previously opened first listener must have been closed on error.
+	rebindLn, err := net.Listen("tcp", freeAddr)
+	if err != nil {
+		t.Fatalf("first listener %s was leaked after bind failure on second listener: %v", freeAddr, err)
+	}
+	_ = rebindLn.Close()
 }

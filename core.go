@@ -269,12 +269,19 @@ const (
 	maxDNSCacheEntries = 4096
 	dnsCacheTTL        = 2 * time.Minute
 	dnsCacheSWRWindow  = 2 * time.Minute
+	dnsLookupTimeout   = 4 * time.Second
 )
 
 type dnsEntry struct {
 	ips        []net.IP
 	expiresAt  time.Time
 	refreshing bool
+}
+
+type dnsFlightCall struct {
+	done chan struct{}
+	ips  []net.IP
+	err  error
 }
 
 type Outbound struct {
@@ -284,6 +291,9 @@ type Outbound struct {
 	hasIPv6      bool
 	dnsMu        sync.RWMutex
 	dnsCache     map[string]dnsEntry
+	flightMu     sync.Mutex
+	inFlight     map[string]*dnsFlightCall
+	lookupIP     func(ctx context.Context, network, host string) ([]net.IP, error)
 }
 
 func (o *Outbound) InvalidateDNS(host string) {
@@ -300,6 +310,7 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 		blockPrivate: c.BlockPrivate,
 		bind:         c.Bind,
 		dnsCache:     make(map[string]dnsEntry),
+		inFlight:     make(map[string]*dnsFlightCall),
 	}
 	o.d = net.Dialer{
 		Timeout:       c.DialTimeout.Duration,
@@ -355,11 +366,57 @@ func isBlockedIP(ip net.IP) bool {
 }
 
 func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	o.flightMu.Lock()
+	if o.inFlight == nil {
+		o.inFlight = make(map[string]*dnsFlightCall)
+	}
+	call, running := o.inFlight[host]
+	if !running {
+		call = &dnsFlightCall{done: make(chan struct{})}
+		o.inFlight[host] = call
+		go func(c *dnsFlightCall, h string) {
+			defer func() {
+				o.flightMu.Lock()
+				if o.inFlight[h] == c {
+					delete(o.inFlight, h)
+				}
+				o.flightMu.Unlock()
+				close(c.done)
+			}()
+			lookupCtx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+			defer cancel()
+			c.ips, c.err = o.doLookupAndCache(lookupCtx, h)
+		}(call, host)
+	}
+	o.flightMu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.ips, call.err
+	default:
+	}
+	select {
+	case <-call.done:
+		return call.ips, call.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP, error) {
 	netProto := "ip4"
 	if o.hasIPv6 {
 		netProto = "ip"
 	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, netProto, host)
+	lookupFn := o.lookupIP
+	if lookupFn == nil {
+		lookupFn = net.DefaultResolver.LookupIP
+	}
+	ips, err := lookupFn(ctx, netProto, host)
 	if err != nil {
 		o.dnsMu.Lock()
 		if cur, exists := o.dnsCache[host]; exists {
@@ -394,6 +451,9 @@ func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, e
 
 	now := time.Now()
 	o.dnsMu.Lock()
+	if o.dnsCache == nil {
+		o.dnsCache = make(map[string]dnsEntry)
+	}
 	o.evictDNSCacheLocked(now, host)
 	o.dnsCache[host] = dnsEntry{
 		ips:        valid,
@@ -402,6 +462,34 @@ func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, e
 	}
 	o.dnsMu.Unlock()
 	return valid, nil
+}
+
+func (o *Outbound) promoteCachedIP(host string, winner net.IP) {
+	if host == "" || winner == nil {
+		return
+	}
+	o.dnsMu.Lock()
+	defer o.dnsMu.Unlock()
+	cur, ok := o.dnsCache[host]
+	if !ok || len(cur.ips) <= 1 || cur.ips[0].Equal(winner) {
+		return
+	}
+	idx := -1
+	for j := 1; j < len(cur.ips); j++ {
+		if cur.ips[j].Equal(winner) {
+			idx = j
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	promoted := make([]net.IP, len(cur.ips))
+	promoted[0] = cur.ips[idx]
+	copy(promoted[1:idx+1], cur.ips[:idx])
+	copy(promoted[idx+1:], cur.ips[idx+1:])
+	cur.ips = promoted
+	o.dnsCache[host] = cur
 }
 
 func (o *Outbound) evictDNSCacheLocked(now time.Time, incomingHost string) {
@@ -471,10 +559,16 @@ func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, er
 }
 
 func (o *Outbound) Dial(ctx context.Context, host string, port int) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
 	ips, err := o.ResolveTarget(rctx, host)
 	rcancel()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		network := "tcp4"
 		if o.hasIPv6 {
 			network = "tcp"
@@ -499,6 +593,9 @@ func (o *Outbound) Dial(ctx context.Context, host string, port int) (net.Conn, e
 			cancel()
 		}
 		if err == nil {
+			if i > 0 && net.ParseIP(host) == nil {
+				o.promoteCachedIP(host, ip)
+			}
 			enableTCPNoDelay(c)
 			return c, nil
 		}
@@ -653,11 +750,30 @@ func relay(a, b net.Conn, idle time.Duration) {
 		defer bufPool.Put(bp)
 		buf := *bp
 
-		var err error
+		var (
+			err            error
+			readDeadline   time.Time
+			readHalfClosed bool
+			writeDeadline  time.Time
+			writeArmed     bool
+		)
+		clearWriteDeadline := func() {
+			if writeArmed && !aborted.Load() {
+				_ = dst.SetWriteDeadline(time.Time{})
+			}
+			writeArmed = false
+			writeDeadline = time.Time{}
+		}
+
 		for {
+			if aborted.Load() {
+				err = net.ErrClosed
+				break
+			}
 			wait := poll
 			now := time.Now()
-			if halfClosed.Load() {
+			hc := halfClosed.Load()
+			if hc {
 				ref := max(effectiveLatest(), halfCloseNano.Load())
 				rem := closeGrace - now.Sub(time.Unix(0, ref))
 				if rem <= 0 {
@@ -675,21 +791,32 @@ func relay(a, b net.Conn, idle time.Duration) {
 					wait = rem
 				}
 			}
-			_ = src.SetReadDeadline(now.Add(wait))
+
+			if readDeadline.IsZero() || (hc && !readHalfClosed) || readDeadline.Sub(now) <= wait/2 {
+				newReadDeadline := now.Add(wait)
+				if writeArmed && writeDeadline.Before(newReadDeadline) {
+					clearWriteDeadline()
+				}
+				if !aborted.Load() {
+					readDeadline = newReadDeadline
+					readHalfClosed = hc
+					_ = src.SetReadDeadline(readDeadline)
+				}
+			}
 
 			n, rerr := src.Read(buf)
 			if n > 0 {
-				lastActive.Store(time.Now().UnixNano())
-				if idle > 0 {
-					_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				writeNow := time.Now()
+				lastActive.Store(writeNow.UnixNano())
+				if idle > 0 && !aborted.Load() && (!writeArmed || writeDeadline.Sub(writeNow) <= idle/2 || writeDeadline.Before(readDeadline)) {
+					writeDeadline = writeNow.Add(idle)
+					writeArmed = true
+					_ = dst.SetWriteDeadline(writeDeadline)
 				}
 				nw, werr := dst.Write(buf[:n])
 				if nw > 0 {
 					lastActive.Store(time.Now().UnixNano())
 					ctr.Add(int64(nw))
-				}
-				if werr == nil && idle > 0 && !aborted.Load() {
-					_ = dst.SetWriteDeadline(time.Time{})
 				}
 				if werr != nil {
 					err = werr
@@ -712,6 +839,8 @@ func relay(a, b net.Conn, idle time.Duration) {
 				}
 				var ne net.Error
 				if errors.As(rerr, &ne) && ne.Timeout() {
+					readDeadline = time.Time{}
+					clearWriteDeadline()
 					latest := effectiveLatest()
 					if halfClosed.Load() {
 						ref := max(latest, halfCloseNano.Load())

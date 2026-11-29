@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -567,4 +571,318 @@ func TestWSControlFrameSurvivedExpiredWriteDeadline(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("pingLoop did not stop on Close()")
 	}
+}
+
+// 7. 并发 Write + SetWriteDeadline + Ping/Pong 控制帧无竞争、不丢弃未来 WriteDeadline、且 SetDeadline(now) 立即解除阻塞
+func TestWSConcurrentWriteSetWriteDeadlineAndPingPong(t *testing.T) {
+	// (a) 并发写数据帧、反复设置/清除 SetWriteDeadline、同时服务端读循环回发 Pong 控制帧
+	rawClient, clientBR, serverWS := dialUpgradedWSPair(t, nil)
+	_ = rawClient.SetDeadline(time.Now().Add(10 * time.Second))
+
+	const numFrames = 200
+	const numPings = 40
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	// 服务端并发写数据帧 + 交替更新/清除 SetWriteDeadline
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < numFrames; i++ {
+			if i%4 == 0 {
+				if err := serverWS.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					errCh <- fmt.Errorf("SetWriteDeadline(future) at %d: %w", i, err)
+					return
+				}
+			} else if i%4 == 2 {
+				if err := serverWS.SetWriteDeadline(time.Time{}); err != nil {
+					errCh <- fmt.Errorf("SetWriteDeadline(zero) at %d: %w", i, err)
+					return
+				}
+			}
+			msg := fmt.Sprintf("frame-%03d", i)
+			if _, err := serverWS.Write([]byte(msg)); err != nil {
+				errCh <- fmt.Errorf("serverWS.Write %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	// 客户端持续发送 Ping 控制帧，触发服务端 Read 内的 writeControlFrame(0x0A) 与 Write/SetWriteDeadline 并发交错
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < numPings; i++ {
+			p := fmt.Sprintf("ping-%02d", i)
+			frame := buildMaskedWSFrame(0x09, []byte(p), [4]byte{byte(i), 0x22, 0x33, 0x44})
+			if _, err := rawClient.Write(frame); err != nil {
+				errCh <- fmt.Errorf("client ping write %d: %w", i, err)
+				return
+			}
+			if i%5 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		doneFrame := buildMaskedWSFrame(0x02, []byte("ALL_PINGS_SENT"), [4]byte{0xAA, 0xBB, 0xCC, 0xDD})
+		if _, err := rawClient.Write(doneFrame); err != nil {
+			errCh <- fmt.Errorf("client done write: %w", err)
+		}
+	}()
+
+	// 服务端读协程消费所有 Ping（触发 Pong）直到收到最终数据帧
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64)
+		n, err := serverWS.Read(buf)
+		if err != nil {
+			errCh <- fmt.Errorf("serverWS.Read: %w", err)
+			return
+		}
+		if string(buf[:n]) != "ALL_PINGS_SENT" {
+			errCh <- fmt.Errorf("unexpected client final payload: %q", buf[:n])
+		}
+	}()
+
+	// 客户端读取全部 200 个数据帧与 40 个 Pong 帧
+	gotData := 0
+	gotPongs := 0
+	for gotData < numFrames || gotPongs < numPings {
+		op, payload, err := readServerWSFrame(clientBR)
+		if err != nil {
+			t.Fatalf("readServerWSFrame failed (data=%d pongs=%d): %v", gotData, gotPongs, err)
+		}
+		switch op {
+		case 0x02:
+			want := fmt.Sprintf("frame-%03d", gotData)
+			if string(payload) != want {
+				t.Fatalf("data frame %d mismatch: got %q, want %q", gotData, string(payload), want)
+			}
+			gotData++
+		case 0x0A:
+			gotPongs++
+		case 0x09:
+			// ignore periodic server ping
+		default:
+			t.Fatalf("unexpected opcode 0x%02x", op)
+		}
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// (b) 验证 writeControlFrame 成功后会完整恢复未过期的调用方 WriteDeadline，而不会将其清空为永久阻塞
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	wc := &wsConn{
+		Conn:     p1,
+		r:        bufio.NewReader(p1),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	wc.lastActive.Store(time.Now().Add(-time.Minute).UnixNano())
+
+	if err := wc.SetWriteDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+
+	// 仅读取一次服务端 Ping 帧后停止读取，随后 wc.Write 必须在原 150ms WriteDeadline 到期时超时返回
+	pingReadDone := make(chan error, 1)
+	go func() {
+		_ = p2.SetReadDeadline(time.Now().Add(time.Second))
+		op, _, err := readServerWSFrame(p2)
+		if err == nil && op != 0x09 {
+			err = fmt.Errorf("expected ping 0x09, got 0x%02x", op)
+		}
+		pingReadDone <- err
+	}()
+	wc.wmu.Lock()
+	ctrlErr := wc.writeControlFrame(0x09, nil)
+	wc.wmu.Unlock()
+	if ctrlErr != nil {
+		t.Fatalf("writeControlFrame failed: %v", ctrlErr)
+	}
+	if err := <-pingReadDone; err != nil {
+		t.Fatalf("peer read ping failed: %v", err)
+	}
+
+	startWrite := time.Now()
+	_, wErr := wc.Write([]byte("must-respect-restored-deadline"))
+	elapsed := time.Since(startWrite)
+	var ne net.Error
+	if !errors.As(wErr, &ne) || !ne.Timeout() {
+		t.Fatalf("expected timeout error from restored future WriteDeadline, got %v", wErr)
+	}
+	if elapsed > 800*time.Millisecond {
+		t.Fatalf("Write waited %v instead of respecting ~150ms restored WriteDeadline", elapsed)
+	}
+
+	// (c) 验证 SetDeadline(time.Now()) 立即唤醒阻塞在底层 Write 中的 wsConn.Write（绝不在 wmu 上死锁）
+	q1, q2 := net.Pipe()
+	defer q1.Close()
+	defer q2.Close()
+	wcAbort := &wsConn{
+		Conn:     q1,
+		r:        bufio.NewReader(q1),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	var writeDone atomic.Bool
+	abortErrCh := make(chan error, 1)
+	go func() {
+		_, err := wcAbort.Write([]byte("blocked-write"))
+		writeDone.Store(true)
+		abortErrCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if writeDone.Load() {
+		t.Fatal("expected wcAbort.Write to be blocked on unread net.Pipe")
+	}
+	if err := wcAbort.SetDeadline(time.Now()); err != nil {
+		t.Fatalf("SetDeadline(now): %v", err)
+	}
+	select {
+	case err := <-abortErrCh:
+		var timeoutErr net.Error
+		if !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() {
+			t.Fatalf("expected timeout error after SetDeadline(now), got %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("SetDeadline(time.Now()) deadlocked or failed to unblock wsConn.Write")
+	}
+}
+
+// 8. 回归测试：普通 Sec-WebSocket-Protocol 子协议名（chat/trojan/binary/vless）绝不误解码为 0-RTT early data，
+// 而真实的 >=18B Base64 early data 及显式 ?ed=2048 客户端仍正常提取
+func TestWSSubprotocolNotMisdecodedAsEarlyData(t *testing.T) {
+	upgradeWithProto := func(t *testing.T, path, protoHdr string) (net.Conn, *http.Response, *wsConn) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		type res struct {
+			ws  net.Conn
+			err error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			raw, aErr := ln.Accept()
+			if aErr != nil {
+				ch <- res{err: aErr}
+				return
+			}
+			br := bufio.NewReaderSize(raw, 8192)
+			wsC, uErr := UpgradeWebSocket(raw, br, nil)
+			if uErr != nil {
+				_ = raw.Close()
+			}
+			ch <- res{ws: wsC, err: uErr}
+		}()
+
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		req := "GET " + path + " HTTP/1.1\r\n" +
+			"Host: example.com\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+			"Sec-WebSocket-Version: 13\r\n"
+		if protoHdr != "" {
+			req += "Sec-WebSocket-Protocol: " + protoHdr + "\r\n"
+		}
+		req += "\r\n"
+		if _, err := c.Write([]byte(req)); err != nil {
+			_ = c.Close()
+			t.Fatalf("write upgrade req: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReaderSize(c, 8192), nil)
+		if err != nil || resp.StatusCode != 101 {
+			_ = c.Close()
+			t.Fatalf("upgrade failed: err=%v resp=%v", err, resp)
+		}
+		r := <-ch
+		if r.err != nil {
+			_ = c.Close()
+			t.Fatalf("server upgrade failed: %v", r.err)
+		}
+		wc := r.ws.(*wsConn)
+		t.Cleanup(func() {
+			_ = c.Close()
+			_ = wc.Close()
+		})
+		return c, resp, wc
+	}
+
+	// (a) 普通子协议名不得被当作 0-RTT early data 注入数据流
+	for _, proto := range []string{"chat", "trojan", "binary", "vless", "chat, binary"} {
+		t.Run("subprotocol_"+proto, func(t *testing.T) {
+			client, resp, serverWS := upgradeWithProto(t, "/ws", proto)
+			if gotEcho := resp.Header.Get("Sec-WebSocket-Protocol"); gotEcho != "" {
+				t.Fatalf("expected empty echoed Sec-WebSocket-Protocol for %q, got %q", proto, gotEcho)
+			}
+			want := []byte("clean-app-payload")
+			frame := buildMaskedWSFrame(0x02, want, [4]byte{0x12, 0x34, 0x56, 0x78})
+			if _, err := client.Write(frame); err != nil {
+				t.Fatalf("client write frame: %v", err)
+			}
+			buf := make([]byte, 64)
+			n, err := serverWS.Read(buf)
+			if err != nil {
+				t.Fatalf("serverWS.Read: %v", err)
+			}
+			if !bytes.Equal(buf[:n], want) {
+				t.Fatalf("subprotocol %q corrupted read stream: got %x (%q), want %x (%q)", proto, buf[:n], buf[:n], want, want)
+			}
+		})
+	}
+
+	// (b) 真实的 >=18B Base64 0-RTT early data（即使未携带 ?ed= 参数）仍正常解码并回显
+	t.Run("real_early_data_ge_18B", func(t *testing.T) {
+		edPayload := make([]byte, 26)
+		for i := range edPayload {
+			edPayload[i] = byte(0xA0 + i)
+		}
+		token := base64.RawURLEncoding.EncodeToString(edPayload)
+		_, resp, serverWS := upgradeWithProto(t, "/vless-ws", token)
+		if gotEcho := resp.Header.Get("Sec-WebSocket-Protocol"); gotEcho != token {
+			t.Fatalf("expected echoed Sec-WebSocket-Protocol %q, got %q", token, gotEcho)
+		}
+		buf := make([]byte, 64)
+		n, err := serverWS.Read(buf)
+		if err != nil {
+			t.Fatalf("serverWS.Read early data: %v", err)
+		}
+		if !bytes.Equal(buf[:n], edPayload) {
+			t.Fatalf("early data mismatch: got %x, want %x", buf[:n], edPayload)
+		}
+	})
+
+	// (c) 显式携带 ?ed=2048 查询参数时，短 Base64 early data 仍按 0-RTT 提取
+	t.Run("explicit_ed_query_short_payload", func(t *testing.T) {
+		edPayload := []byte("short-ed")
+		token := base64.RawURLEncoding.EncodeToString(edPayload)
+		_, resp, serverWS := upgradeWithProto(t, "/vless-ws?ed=2048", token)
+		if gotEcho := resp.Header.Get("Sec-WebSocket-Protocol"); gotEcho != token {
+			t.Fatalf("expected echoed Sec-WebSocket-Protocol %q, got %q", token, gotEcho)
+		}
+		buf := make([]byte, 64)
+		n, err := serverWS.Read(buf)
+		if err != nil {
+			t.Fatalf("serverWS.Read short ?ed=2048 early data: %v", err)
+		}
+		if !bytes.Equal(buf[:n], edPayload) {
+			t.Fatalf("short ?ed=2048 early data mismatch: got %q, want %q", buf[:n], edPayload)
+		}
+	})
 }
