@@ -4,14 +4,29 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -40,46 +55,497 @@ func captureRealClientHello(t *testing.T, serverName string) []byte {
 	return append([]byte(nil), buf[:n]...)
 }
 
-// buildLargeClientHello builds a valid >8KB (e.g. 12KB) post-quantum sized TLS ClientHello
-// with SNI and RFC 7685 TLS padding extension (0x0015).
-func buildLargeClientHello(sni string, padSize int) []byte {
-	sniBytes := []byte(sni)
-	// SNI extension (0x0000)
-	var sniExt bytes.Buffer
-	_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)+3))
-	sniExt.WriteByte(0x00) // host_name
-	_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)))
-	sniExt.Write(sniBytes)
+// buildRealityClientHello constructs an authentic TLS 1.3 + XTLS/REALITY ClientHello record
+// with a real X25519 key_share (0x001d), AES-128-GCM encrypted SessionID, and optional RFC 7685 padding.
+func buildRealityClientHello(t *testing.T, serverPubB64, sni, shortIDHex string, ts time.Time, padSize int) (record []byte, hsMsg []byte, clientEphPriv *ecdh.PrivateKey, authKey []byte) {
+	t.Helper()
+
+	rawSrvPub, err := decodeRealityKey(serverPubB64)
+	if err != nil {
+		t.Fatalf("decode server pubkey: %v", err)
+	}
+	srvPub, err := ecdh.X25519().NewPublicKey(rawSrvPub)
+	if err != nil {
+		t.Fatalf("parse server pubkey: %v", err)
+	}
+	clientEphPriv, err = ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate client x25519: %v", err)
+	}
+	clientPubBytes := clientEphPriv.PublicKey().Bytes()
+
+	var clientRandom [32]byte
+	if _, err := rand.Read(clientRandom[:]); err != nil {
+		t.Fatalf("rand clientRandom: %v", err)
+	}
 
 	var exts bytes.Buffer
-	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0000))
-	_ = binary.Write(&exts, binary.BigEndian, uint16(sniExt.Len()))
-	exts.Write(sniExt.Bytes())
+	// 1. SNI (0x0000)
+	if sni != "" {
+		sniBytes := []byte(sni)
+		var sniExt bytes.Buffer
+		_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)+3))
+		sniExt.WriteByte(0x00)
+		_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)))
+		sniExt.Write(sniBytes)
+		_ = binary.Write(&exts, binary.BigEndian, uint16(0x0000))
+		_ = binary.Write(&exts, binary.BigEndian, uint16(sniExt.Len()))
+		exts.Write(sniExt.Bytes())
+	}
+	// 2. supported_groups (0x000a): X25519 (0x001d)
+	exts.Write([]byte{0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d})
+	// 3. signature_algorithms (0x000d): Ed25519 (0x0807), ECDSA-P256-SHA256 (0x0403)
+	exts.Write([]byte{0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x08, 0x07, 0x04, 0x03})
+	// 4. ALPN (0x0010): "http/1.1"
+	alpn := []byte("http/1.1")
+	var alpnExt bytes.Buffer
+	_ = binary.Write(&alpnExt, binary.BigEndian, uint16(1+len(alpn)))
+	alpnExt.WriteByte(byte(len(alpn)))
+	alpnExt.Write(alpn)
+	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0010))
+	_ = binary.Write(&exts, binary.BigEndian, uint16(alpnExt.Len()))
+	exts.Write(alpnExt.Bytes())
+	// 5. supported_versions (0x002b): TLS 1.3 (0x0304)
+	exts.Write([]byte{0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04})
+	// 6. key_share (0x0033): prepend GREASE entry (0x2a2a) before X25519 (0x001d) + 32B pubkey
+	// to verify multi-entry key_share parsing (as emitted by Chrome/uTLS/post-quantum clients).
+	var ksEntries bytes.Buffer
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(0x2a2a))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(1))
+	ksEntries.WriteByte(0x00)
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(0x001d))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(len(clientPubBytes)))
+	ksEntries.Write(clientPubBytes)
 
-	// Padding extension (0x0015)
-	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0015))
-	_ = binary.Write(&exts, binary.BigEndian, uint16(padSize))
-	exts.Write(make([]byte, padSize))
+	var ksExt bytes.Buffer
+	_ = binary.Write(&ksExt, binary.BigEndian, uint16(ksEntries.Len()))
+	ksExt.Write(ksEntries.Bytes())
+	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0033))
+	_ = binary.Write(&exts, binary.BigEndian, uint16(ksExt.Len()))
+	exts.Write(ksExt.Bytes())
+	// 7. Optional RFC 7685 Padding (0x0015) for >8KB post-quantum size testing
+	if padSize > 0 {
+		_ = binary.Write(&exts, binary.BigEndian, uint16(0x0015))
+		_ = binary.Write(&exts, binary.BigEndian, uint16(padSize))
+		exts.Write(make([]byte, padSize))
+	}
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03})       // TLS 1.2 legacy_version
-	body.Write(make([]byte, 32))         // Random
-	body.WriteByte(32)                   // SessionID len = 32
-	body.Write(bytes.Repeat([]byte{0xab}, 32))
-	body.Write([]byte{0x00, 0x02, 0xc0, 0x2b}) // CipherSuites: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-	body.Write([]byte{0x01, 0x00})             // Compression: null
+	body.Write([]byte{0x03, 0x03})             // legacy_version TLS 1.2
+	body.Write(clientRandom[:])                // Random (32B)
+	body.WriteByte(32)                         // SessionID len = 32
+	body.Write(make([]byte, 32))               // Zeroed SessionID placeholder for AAD
+	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // TLS_AES_128_GCM_SHA256
+	body.Write([]byte{0x01, 0x00})             // legacy_compression_methods: null
 	_ = binary.Write(&body, binary.BigEndian, uint16(exts.Len()))
 	body.Write(exts.Bytes())
 
-	hsLen := body.Len()
-	var record bytes.Buffer
-	record.Write([]byte{0x16, 0x03, 0x01})
-	_ = binary.Write(&record, binary.BigEndian, uint16(4+hsLen))
-	record.WriteByte(0x01) // ClientHello
-	record.Write([]byte{byte(hsLen >> 16), byte(hsLen >> 8), byte(hsLen)})
-	record.Write(body.Bytes())
-	return record.Bytes()
+	hsBody := body.Bytes()
+	hsMsg = make([]byte, 4+len(hsBody))
+	hsMsg[0] = 0x01 // ClientHello
+	hsMsg[1] = byte(len(hsBody) >> 16)
+	hsMsg[2] = byte(len(hsBody) >> 8)
+	hsMsg[3] = byte(len(hsBody))
+	copy(hsMsg[4:], hsBody)
+
+	// Derive REALITY authKey and encrypt 16-byte plaintext into hsMsg[39:71] using zeroed hsMsg as AAD
+	sharedKey, err := clientEphPriv.ECDH(srvPub)
+	if err != nil {
+		t.Fatalf("client x25519 ecdh: %v", err)
+	}
+	authKey = hkdfSHA256(sharedKey, clientRandom[:20], []byte("REALITY"), 16)
+	block, err := aes.NewCipher(authKey)
+	if err != nil {
+		t.Fatalf("aes cipher: %v", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatalf("gcm: %v", err)
+	}
+
+	sid, err := parseRealityShortID(shortIDHex)
+	if err != nil {
+		t.Fatalf("parse shortID: %v", err)
+	}
+	var plain [16]byte
+	plain[0], plain[1], plain[2], plain[3] = 1, 8, 24, 0
+	binary.BigEndian.PutUint32(plain[4:8], uint32(ts.Unix()))
+	copy(plain[8:16], sid[:])
+
+	aad := append([]byte(nil), hsMsg...)
+	sealed := aead.Seal(nil, clientRandom[20:32], plain[:], aad)
+	copy(hsMsg[39:71], sealed)
+
+	record = make([]byte, 5+len(hsMsg))
+	record[0] = 0x16
+	record[1], record[2] = 0x03, 0x01
+	binary.BigEndian.PutUint16(record[3:5], uint16(len(hsMsg)))
+	copy(record[5:], hsMsg)
+	return record, hsMsg, clientEphPriv, authKey
 }
+
+// --- Minimal RFC 8446 TLS 1.3 client helper for verifying REALITY end-to-end ---
+
+func tls13HKDFExtract(salt, ikm []byte) []byte {
+	if len(salt) == 0 {
+		salt = make([]byte, sha256.Size)
+	}
+	m := hmac.New(sha256.New, salt)
+	m.Write(ikm)
+	return m.Sum(nil)
+}
+
+func tls13HKDFExpandLabel(secret []byte, label string, ctx []byte, length int) []byte {
+	fullLabel := "tls13 " + label
+	var info bytes.Buffer
+	_ = binary.Write(&info, binary.BigEndian, uint16(length))
+	info.WriteByte(byte(len(fullLabel)))
+	info.WriteString(fullLabel)
+	info.WriteByte(byte(len(ctx)))
+	info.Write(ctx)
+
+	out := make([]byte, 0, length)
+	var prev []byte
+	for i := byte(1); len(out) < length; i++ {
+		m := hmac.New(sha256.New, secret)
+		m.Write(prev)
+		m.Write(info.Bytes())
+		m.Write([]byte{i})
+		prev = m.Sum(nil)
+		out = append(out, prev...)
+	}
+	return out[:length]
+}
+
+func tls13DeriveSecret(secret []byte, label string, transcriptHash []byte) []byte {
+	return tls13HKDFExpandLabel(secret, label, transcriptHash, sha256.Size)
+}
+
+func tls13RecordNonce(iv []byte, seq uint64) []byte {
+	nonce := append([]byte(nil), iv...)
+	var seqBytes [8]byte
+	binary.BigEndian.PutUint64(seqBytes[:], seq)
+	for i := 0; i < 8; i++ {
+		nonce[4+i] ^= seqBytes[i]
+	}
+	return nonce
+}
+
+func tls13WriteRecord(w io.Writer, aead cipher.AEAD, iv []byte, seq *uint64, innerType byte, payload []byte) error {
+	inner := make([]byte, len(payload)+1)
+	copy(inner, payload)
+	inner[len(payload)] = innerType
+	ctLen := len(inner) + aead.Overhead()
+	hdr := []byte{0x17, 0x03, 0x03, byte(ctLen >> 8), byte(ctLen)}
+	nonce := tls13RecordNonce(iv, *seq)
+	*seq++
+	ct := aead.Seal(nil, nonce, inner, hdr)
+	_, err := w.Write(append(hdr, ct...))
+	return err
+}
+
+func tls13ReadEncryptedRecord(r io.Reader, aead cipher.AEAD, iv []byte, seq *uint64) (byte, []byte, error) {
+	for {
+		var hdr [5]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return 0, nil, err
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return 0, nil, err
+		}
+		if hdr[0] == 0x14 { // ChangeCipherSpec middlebox compat
+			continue
+		}
+		if hdr[0] != 0x17 {
+			return 0, nil, fmt.Errorf("unexpected tls record type 0x%02x", hdr[0])
+		}
+		nonce := tls13RecordNonce(iv, *seq)
+		*seq++
+		plain, err := aead.Open(nil, nonce, body, hdr[:])
+		if err != nil {
+			return 0, nil, fmt.Errorf("decrypt tls13 record: %w", err)
+		}
+		end := len(plain) - 1
+		for end >= 0 && plain[end] == 0 {
+			end--
+		}
+		if end < 0 {
+			return 0, nil, fmt.Errorf("empty tls13 inner plaintext")
+		}
+		return plain[end], plain[:end], nil
+	}
+}
+
+type realityTLS13Client struct {
+	conn     net.Conn
+	cAPAEAD  cipher.AEAD
+	cAPIV    []byte
+	cAPSeq   uint64
+	sAPAEAD  cipher.AEAD
+	sAPIV    []byte
+	sAPSeq   uint64
+	peerCert *x509.Certificate
+	authKey  []byte
+}
+
+func dialRealityTLS13(t *testing.T, addr, serverPubB64, sni, shortIDHex string, padSize int) *realityTLS13Client {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial reality server: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	chRecord, chHS, clientPriv, authKey := buildRealityClientHello(t, serverPubB64, sni, shortIDHex, time.Now(), padSize)
+	if _, err := conn.Write(chRecord); err != nil {
+		conn.Close()
+		t.Fatalf("write ClientHello: %v", err)
+	}
+
+	// Read ServerHello record (plaintext 0x16)
+	var shHdr [5]byte
+	if _, err := io.ReadFull(conn, shHdr[:]); err != nil {
+		conn.Close()
+		t.Fatalf("read ServerHello header: %v", err)
+	}
+	if shHdr[0] != 0x16 {
+		conn.Close()
+		t.Fatalf("expected Handshake record 0x16 for ServerHello, got 0x%02x", shHdr[0])
+	}
+	shRecLen := int(binary.BigEndian.Uint16(shHdr[3:5]))
+	shHS := make([]byte, shRecLen)
+	if _, err := io.ReadFull(conn, shHS); err != nil {
+		conn.Close()
+		t.Fatalf("read ServerHello body: %v", err)
+	}
+	if len(shHS) < 42 || shHS[0] != 0x02 {
+		conn.Close()
+		t.Fatalf("expected ServerHello (0x02), got len=%d type=0x%02x", len(shHS), shHS[0])
+	}
+
+	// Parse ServerHello key_share (0x0033 -> group 0x001d)
+	idx := 4 + 2 + 32 // header + version + random
+	sessLen := int(shHS[idx])
+	idx += 1 + sessLen + 2 + 1 // sessID + cipherSuite(2B) + compression(1B)
+	extLen := int(binary.BigEndian.Uint16(shHS[idx : idx+2]))
+	idx += 2
+	extEnd := idx + extLen
+	var srvX25519Bytes []byte
+	for idx+4 <= extEnd {
+		et := binary.BigEndian.Uint16(shHS[idx : idx+2])
+		el := int(binary.BigEndian.Uint16(shHS[idx+2 : idx+4]))
+		idx += 4
+		if et == 0x0033 && el >= 4 {
+			grp := binary.BigEndian.Uint16(shHS[idx : idx+2])
+			kl := int(binary.BigEndian.Uint16(shHS[idx+2 : idx+4]))
+			if grp == 0x001d && kl == 32 && 4+kl <= el {
+				srvX25519Bytes = append([]byte(nil), shHS[idx+4:idx+4+32]...)
+			}
+		}
+		idx += el
+	}
+	if len(srvX25519Bytes) != 32 {
+		conn.Close()
+		t.Fatalf("missing X25519 key_share in ServerHello")
+	}
+
+	srvEphPub, err := ecdh.X25519().NewPublicKey(srvX25519Bytes)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("parse server ephemeral key: %v", err)
+	}
+	tlsShared, err := clientPriv.ECDH(srvEphPub)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("tls13 ecdh: %v", err)
+	}
+
+	// TLS 1.3 handshake key schedule
+	emptyHash := sha256.Sum256(nil)
+	earlySecret := tls13HKDFExtract(make([]byte, 32), make([]byte, 32))
+	derived1 := tls13DeriveSecret(earlySecret, "derived", emptyHash[:])
+	handshakeSecret := tls13HKDFExtract(derived1, tlsShared)
+
+	transcript := sha256.New()
+	transcript.Write(chHS)
+	transcript.Write(shHS)
+	thCHSH := transcript.Sum(nil)
+
+	clientHS := tls13DeriveSecret(handshakeSecret, "c hs traffic", thCHSH)
+	serverHS := tls13DeriveSecret(handshakeSecret, "s hs traffic", thCHSH)
+
+	sHSBlock, _ := aes.NewCipher(tls13HKDFExpandLabel(serverHS, "key", nil, 16))
+	sHSAEAD, _ := cipher.NewGCM(sHSBlock)
+	sHSIV := tls13HKDFExpandLabel(serverHS, "iv", nil, 12)
+	var sHSSeq uint64
+
+	cHSBlock, _ := aes.NewCipher(tls13HKDFExpandLabel(clientHS, "key", nil, 16))
+	cHSAEAD, _ := cipher.NewGCM(cHSBlock)
+	cHSIV := tls13HKDFExpandLabel(clientHS, "iv", nil, 12)
+	var cHSSeq uint64
+
+	// Read encrypted handshake messages: EncryptedExtensions(8), Certificate(11), CertificateVerify(15), Finished(20)
+	var hsBuf []byte
+	var peerCert *x509.Certificate
+	var gotFinished bool
+	for !gotFinished {
+		if len(hsBuf) < 4 {
+			ct, data, err := tls13ReadEncryptedRecord(conn, sHSAEAD, sHSIV, &sHSSeq)
+			if err != nil {
+				conn.Close()
+				t.Fatalf("read server handshake record: %v", err)
+			}
+			if ct != 0x16 {
+				conn.Close()
+				t.Fatalf("expected inner handshake 0x16, got 0x%02x", ct)
+			}
+			hsBuf = append(hsBuf, data...)
+			continue
+		}
+		mType := hsBuf[0]
+		mLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+		if len(hsBuf) < 4+mLen {
+			ct, data, err := tls13ReadEncryptedRecord(conn, sHSAEAD, sHSIV, &sHSSeq)
+			if err != nil {
+				conn.Close()
+				t.Fatalf("read continuation handshake record: %v", err)
+			}
+			if ct != 0x16 {
+				conn.Close()
+				t.Fatalf("expected inner handshake 0x16, got 0x%02x", ct)
+			}
+			hsBuf = append(hsBuf, data...)
+			continue
+		}
+		msg := hsBuf[:4+mLen]
+		hsBuf = hsBuf[4+mLen:]
+		mBody := msg[4:]
+
+		switch mType {
+		case 0x08: // EncryptedExtensions
+			transcript.Write(msg)
+
+		case 0x0b: // Certificate
+			// request_context_len(1B) + cert_list_len(3B) + cert_data_len(3B) + cert_der
+			ctxLen := int(mBody[0])
+			off := 1 + ctxLen + 3
+			certLen := int(mBody[off])<<16 | int(mBody[off+1])<<8 | int(mBody[off+2])
+			certDER := mBody[off+3 : off+3+certLen]
+			cert, err := x509.ParseCertificate(certDER)
+			if err != nil {
+				conn.Close()
+				t.Fatalf("parse server cert: %v", err)
+			}
+			peerCert = cert
+			// Verify authentic XTLS/REALITY HMAC-SHA512(authKey, ed25519Pub) == cert.Signature!
+			edPub, ok := cert.PublicKey.(ed25519.PublicKey)
+			if !ok {
+				conn.Close()
+				t.Fatalf("expected Ed25519 public key in REALITY cert, got %T", cert.PublicKey)
+			}
+			mac := hmac.New(sha512.New, authKey)
+			mac.Write(edPub)
+			wantSig := mac.Sum(nil)
+			if !bytes.Equal(cert.Signature, wantSig) {
+				conn.Close()
+				t.Fatalf("REALITY cert signature mismatch:\ngot  %x\nwant %x", cert.Signature, wantSig)
+			}
+			transcript.Write(msg)
+
+		case 0x0f: // CertificateVerify
+			if peerCert == nil {
+				conn.Close()
+				t.Fatal("CertificateVerify received before Certificate")
+			}
+			sigScheme := binary.BigEndian.Uint16(mBody[0:2])
+			sigLen := int(binary.BigEndian.Uint16(mBody[2:4]))
+			sig := mBody[4 : 4+sigLen]
+			if sigScheme != 0x0807 {
+				conn.Close()
+				t.Fatalf("expected Ed25519 CertificateVerify (0x0807), got 0x%04x", sigScheme)
+			}
+			var verifyInput bytes.Buffer
+			verifyInput.Write(bytes.Repeat([]byte{0x20}, 64))
+			verifyInput.WriteString("TLS 1.3, server CertificateVerify")
+			verifyInput.WriteByte(0x00)
+			verifyInput.Write(transcript.Sum(nil))
+			edPub := peerCert.PublicKey.(ed25519.PublicKey)
+			if !ed25519.Verify(edPub, verifyInput.Bytes(), sig) {
+				conn.Close()
+				t.Fatal("TLS 1.3 CertificateVerify Ed25519 signature verification failed")
+			}
+			transcript.Write(msg)
+
+		case 0x14: // Server Finished
+			sfKey := tls13HKDFExpandLabel(serverHS, "finished", nil, sha256.Size)
+			mac := hmac.New(sha256.New, sfKey)
+			mac.Write(transcript.Sum(nil))
+			if !bytes.Equal(mBody, mac.Sum(nil)) {
+				conn.Close()
+				t.Fatal("server Finished verify_data mismatch")
+			}
+			transcript.Write(msg)
+			gotFinished = true
+		}
+	}
+
+	thAfterSF := transcript.Sum(nil)
+	// Derive application traffic secrets
+	derived2 := tls13DeriveSecret(handshakeSecret, "derived", emptyHash[:])
+	masterSecret := tls13HKDFExtract(derived2, make([]byte, 32))
+	clientAP := tls13DeriveSecret(masterSecret, "c ap traffic", thAfterSF)
+	serverAP := tls13DeriveSecret(masterSecret, "s ap traffic", thAfterSF)
+
+	// Send Client Finished
+	cfKey := tls13HKDFExpandLabel(clientHS, "finished", nil, sha256.Size)
+	cfMac := hmac.New(sha256.New, cfKey)
+	cfMac.Write(thAfterSF)
+	cfVerify := cfMac.Sum(nil)
+	cfMsg := append([]byte{0x14, 0x00, 0x00, byte(len(cfVerify))}, cfVerify...)
+	if err := tls13WriteRecord(conn, cHSAEAD, cHSIV, &cHSSeq, 0x16, cfMsg); err != nil {
+		conn.Close()
+		t.Fatalf("write Client Finished: %v", err)
+	}
+
+	cAPBlock, _ := aes.NewCipher(tls13HKDFExpandLabel(clientAP, "key", nil, 16))
+	cAPAEAD, _ := cipher.NewGCM(cAPBlock)
+	sAPBlock, _ := aes.NewCipher(tls13HKDFExpandLabel(serverAP, "key", nil, 16))
+	sAPAEAD, _ := cipher.NewGCM(sAPBlock)
+
+	return &realityTLS13Client{
+		conn:     conn,
+		cAPAEAD:  cAPAEAD,
+		cAPIV:    tls13HKDFExpandLabel(clientAP, "iv", nil, 12),
+		sAPAEAD:  sAPAEAD,
+		sAPIV:    tls13HKDFExpandLabel(serverAP, "iv", nil, 12),
+		peerCert: peerCert,
+		authKey:  authKey,
+	}
+}
+
+func (c *realityTLS13Client) WriteApp(p []byte) error {
+	return tls13WriteRecord(c.conn, c.cAPAEAD, c.cAPIV, &c.cAPSeq, 0x17, p)
+}
+
+func (c *realityTLS13Client) ReadApp() ([]byte, error) {
+	for {
+		ct, data, err := tls13ReadEncryptedRecord(c.conn, c.sAPAEAD, c.sAPIV, &c.sAPSeq)
+		if err != nil {
+			return nil, err
+		}
+		if ct == 0x16 { // skip post-handshake messages (e.g., NewSessionTicket if any)
+			continue
+		}
+		if ct != 0x17 {
+			return nil, fmt.Errorf("unexpected app record inner type 0x%02x", ct)
+		}
+		return data, nil
+	}
+}
+
+func (c *realityTLS13Client) Close() error { return c.conn.Close() }
 
 type fakeRemoteAddrConn struct {
 	net.Conn
@@ -87,6 +553,49 @@ type fakeRemoteAddrConn struct {
 }
 
 func (f *fakeRemoteAddrConn) RemoteAddr() net.Addr { return f.raddr }
+
+func startFakeDestTLSServer(t *testing.T, commonName string) string {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(999),
+		Subject:      pkix.Name{CommonName: commonName},
+		DNSNames:     []string{commonName, "www.microsoft.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
 
 func TestEmbeddedFallbackSlowConnDoesNotBlock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -152,6 +661,182 @@ func TestEmbeddedFallbackSlowConnDoesNotBlock(t *testing.T) {
 	_, _ = io.ReadAll(badProxy) // server closes connection without unbounded memory consumption
 }
 
+func TestRealityAuthenticHandshakeEndToEnd(t *testing.T) {
+	destTLS := startFakeDestTLSServer(t, "real-dest.microsoft.test")
+	lim := testLimits()
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Support full 8-byte hex shortID, short 2-byte zero-padded hex shortID ("abcd"), and empty shortID ("").
+	rh, err := newRealityHandler(&RealityConfig{
+		Dest:        destTLS,
+		ServerNames: []string{"www.microsoft.com"},
+		PrivateKey:  priv,
+		PublicKey:   pub,
+		ShortIDs:    []string{"0123456789abcdef", "abcd", ""},
+	}, func(ctx context.Context, c net.Conn) {
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	}, guard, lim, nil)
+	if err != nil {
+		t.Fatalf("newRealityHandler failed: %v", err)
+	}
+
+	srv := startServer(t, rh.handle, lim)
+
+	for _, tc := range []struct {
+		name    string
+		shortID string
+		padSize int
+	}{
+		{"full_8B_shortID", "0123456789abcdef", 0},
+		{"short_2B_zero_padded_shortID", "abcd", 0},
+		{"empty_shortID", "", 0},
+		{"large_12KB_post_quantum_ClientHello", "0123456789abcdef", 11000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := dialRealityTLS13(t, srv, pub, "www.microsoft.com", tc.shortID, tc.padSize)
+			defer client.Close()
+
+			msg := []byte("hello authentic reality: " + tc.name)
+			if err := client.WriteApp(msg); err != nil {
+				t.Fatalf("WriteApp failed: %v", err)
+			}
+			got, err := client.ReadApp()
+			if err != nil {
+				t.Fatalf("ReadApp failed: %v", err)
+			}
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("inner echo mismatch: got %q, want %q", got, msg)
+			}
+		})
+	}
+}
+
+func TestRealityUnauthenticatedSameSNIProbeFallsBackToDest(t *testing.T) {
+	const destCN = "authentic-dest.microsoft.test"
+	destTLS := startFakeDestTLSServer(t, destCN)
+	lim := testLimits()
+	lim.BanAfterFailures = 2
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rh, err := newRealityHandler(&RealityConfig{
+		Dest:        destTLS,
+		ServerNames: []string{"www.microsoft.com"},
+		PrivateKey:  priv,
+		PublicKey:   pub,
+		ShortIDs:    []string{"0123456789abcdef"},
+	}, func(ctx context.Context, c net.Conn) {
+		t.Errorf("inner handler MUST NOT be invoked for unauthenticated/invalid REALITY probes")
+		_ = c.Close()
+	}, guard, lim, nil)
+	if err != nil {
+		t.Fatalf("newRealityHandler failed: %v", err)
+	}
+
+	// 1. Real crypto/tls.Client probing with matching SNI="www.microsoft.com" (no REALITY auth)
+	// MUST transparently receive dest's real certificate (CN=destCN), NOT a local cert, and MUST NOT trigger guard.Fail.
+	testPublicIP := netip.MustParseAddr("203.0.113.88")
+	authFailBefore := stats.AuthFail.Load()
+	for i := 0; i < 4; i++ {
+		c1, c2 := net.Pipe()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		wrapped := &fakeRemoteAddrConn{
+			Conn:  c2,
+			raddr: &net.TCPAddr{IP: net.ParseIP("203.0.113.88"), Port: 50000 + i},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer wrapped.Close()
+			rh.handle(ctx, wrapped)
+		}()
+
+		probe := tls.Client(c1, &tls.Config{
+			ServerName:         "www.microsoft.com",
+			InsecureSkipVerify: true,
+		})
+		_ = probe.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := probe.Handshake(); err != nil {
+			_ = c1.Close()
+			cancel()
+			t.Fatalf("iter %d: probe fallback handshake to real dest failed: %v", i, err)
+		}
+		certs := probe.ConnectionState().PeerCertificates
+		if len(certs) == 0 || certs[0].Subject.CommonName != destCN {
+			_ = probe.Close()
+			cancel()
+			t.Fatalf("iter %d: expected probe to receive dest cert CN=%q, got %+v", i, destCN, certs)
+		}
+		_ = probe.Close()
+		<-done
+		cancel()
+	}
+	if got := stats.AuthFail.Load() - authFailBefore; got != 0 {
+		t.Fatalf("same-SNI REALITY probe incremented stats.AuthFail by %d (expected 0)", got)
+	}
+	if !guard.Acquire(testPublicIP) {
+		t.Fatal("public IP was wrongly banned after same-SNI REALITY probes")
+	}
+	guard.Release(testPublicIP)
+
+	// 2. Wrong ShortID and expired timestamp (>120s skew) must also fall back to dest (never reach inner).
+	echoDest := startEchoTCP(t)
+	rhEcho, err := newRealityHandler(&RealityConfig{
+		Dest:        echoDest,
+		ServerNames: []string{"www.microsoft.com"},
+		PrivateKey:  priv,
+		PublicKey:   pub,
+		ShortIDs:    []string{"0123456789abcdef"},
+	}, func(ctx context.Context, c net.Conn) {
+		t.Errorf("inner handler MUST NOT be invoked for wrong shortID or expired timestamp")
+		_ = c.Close()
+	}, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvEcho := startServer(t, rhEcho.handle, lim)
+
+	cases := []struct {
+		name string
+		sid  string
+		ts   time.Time
+	}{
+		{"wrong_short_id", "deadbeefcafebabe", time.Now()},
+		{"expired_timestamp", "0123456789abcdef", time.Now().Add(-5 * time.Minute)},
+		{"future_timestamp", "0123456789abcdef", time.Now().Add(5 * time.Minute)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, _, _, _ := buildRealityClientHello(t, pub, "www.microsoft.com", tc.sid, tc.ts, 0)
+			conn, err := net.DialTimeout("tcp", srvEcho, 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write(rec); err != nil {
+				t.Fatal(err)
+			}
+			echoed := make([]byte, len(rec))
+			if _, err := io.ReadFull(conn, echoed); err != nil || !bytes.Equal(echoed, rec) {
+				t.Fatalf("%s: expected exact fallback echo to dest, err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestRealityHandshakeTimeoutLargeHelloAndNoSelfBan(t *testing.T) {
 	echoTCP := startEchoTCP(t)
 	lim := testLimits()
@@ -160,9 +845,16 @@ func TestRealityHandshakeTimeoutLargeHelloAndNoSelfBan(t *testing.T) {
 	guard := NewGuard(lim)
 	t.Cleanup(func() { guard.Close() })
 
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	rh, err := newRealityHandler(&RealityConfig{
 		Dest:        echoTCP,
 		ServerNames: []string{"www.microsoft.com"},
+		PrivateKey:  priv,
+		PublicKey:   pub,
 		ShortIDs:    []string{"0123456789abcdef"},
 	}, func(ctx context.Context, c net.Conn) {
 		_ = c.Close()
@@ -172,15 +864,15 @@ func TestRealityHandshakeTimeoutLargeHelloAndNoSelfBan(t *testing.T) {
 	}
 
 	// Verify default NextProtos is strictly ["http/1.1"] to avoid breaking HTTP/1.1 fallbacks.
-	if len(rh.tlsCfg.NextProtos) != 1 || rh.tlsCfg.NextProtos[0] != "http/1.1" {
-		t.Fatalf("expected NextProtos=[\"http/1.1\"], got %v", rh.tlsCfg.NextProtos)
+	if len(rh.nextProtos) != 1 || rh.nextProtos[0] != "http/1.1" {
+		t.Fatalf("expected nextProtos=[\"http/1.1\"], got %v", rh.nextProtos)
 	}
 
 	srv := startServer(t, rh.handle, lim)
 
-	// 1. Stalled TLS client sending matching SNI ClientHello and then stalling forever
+	// 1. Stalled AUTHENTICATED REALITY client sending valid ClientHello and stalling before Client Finished
 	// must time out and close within HandshakeTimeout (~200ms) instead of hanging forever.
-	clientHello := captureRealClientHello(t, "www.microsoft.com")
+	authHello, _, _, _ := buildRealityClientHello(t, pub, "www.microsoft.com", "0123456789abcdef", time.Now(), 0)
 	stalledConn, err := net.DialTimeout("tcp", srv, 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial reality server: %v", err)
@@ -188,41 +880,36 @@ func TestRealityHandshakeTimeoutLargeHelloAndNoSelfBan(t *testing.T) {
 	defer stalledConn.Close()
 
 	start := time.Now()
-	if _, err := stalledConn.Write(clientHello); err != nil {
-		t.Fatalf("write ClientHello: %v", err)
+	if _, err := stalledConn.Write(authHello); err != nil {
+		t.Fatalf("write authenticated ClientHello: %v", err)
 	}
-	// Do NOT send client handshake completion; wait for server to time out and close connection.
 	_ = stalledConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	firstResp := make([]byte, 5)
+	if _, err := io.ReadFull(stalledConn, firstResp); err != nil {
+		t.Fatalf("expected TLS ServerHello record from REALITY server, err=%v", err)
+	}
+	if firstResp[0] != 0x16 {
+		t.Fatalf("expected ServerHello record type 0x16, got 0x%02x", firstResp[0])
+	}
+	// Do NOT send Client Finished; wait for server HandshakeTimeout to close connection.
 	_, _ = io.Copy(io.Discard, stalledConn)
 	elapsed := time.Since(start)
-
 	if elapsed >= 1500*time.Millisecond {
-		t.Fatalf("stalled reality TLS handshake hung too long (%v), expected ~200ms timeout", elapsed)
+		t.Fatalf("stalled authenticated reality TLS handshake hung too long (%v), expected ~200ms timeout", elapsed)
 	}
 
-	// 2. Post-quantum >8KB ClientHello (e.g. ~12KB) must parse cleanly without bufio.ErrBufferFull.
-	largeHello := buildLargeClientHello("www.microsoft.com", 11000)
-	sni, sessID, _, err := sniffClientHello(bufio.NewReaderSize(bytes.NewReader(largeHello), 16384+16))
-	if err != nil || sni != "www.microsoft.com" || len(sessID) != 32 {
-		t.Fatalf("12KB ClientHello sniff failed: err=%v sni=%q sessLen=%d", err, sni, len(sessID))
+	// 2. Post-quantum >8KB (~12KB) REALITY ClientHello must parse cleanly without bufio.ErrBufferFull.
+	largeHello, _, _, _ := buildRealityClientHello(t, pub, "www.microsoft.com", "0123456789abcdef", time.Now(), 11000)
+	if len(largeHello) <= 8192 {
+		t.Fatalf("expected >8KB ClientHello, got %d bytes", len(largeHello))
 	}
-	// Also send the >8KB ClientHello through realityHandler directly and verify it enters TLS handshake (not echo fallback) and times out cleanly.
-	largeConn, err := net.DialTimeout("tcp", srv, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial reality server for large hello: %v", err)
+	info, err := sniffClientHello(bufio.NewReaderSize(bytes.NewReader(largeHello), realityReaderBufSize))
+	if err != nil || info.sni != "www.microsoft.com" || len(info.sessionID) != 32 || len(info.clientX25519Pub) != 32 {
+		t.Fatalf("12KB ClientHello sniff failed: err=%v info=%+v", err, info)
 	}
-	defer largeConn.Close()
-	_, _ = largeConn.Write(largeHello)
-	_ = largeConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	firstResp := make([]byte, 5)
-	if _, err := io.ReadFull(largeConn, firstResp); err != nil {
-		t.Fatalf("expected TLS ServerHello/Alert record for 12KB ClientHello, got err=%v", err)
+	if _, ok := rh.authenticate(info, time.Now()); !ok {
+		t.Fatal("12KB REALITY ClientHello failed cryptographic authentication")
 	}
-	// ServerHello (0x16) or TLS Alert (0x15), NOT echoed ClientHello with 11KB body
-	if firstResp[0] != 0x16 && firstResp[0] != 0x15 {
-		t.Fatalf("unexpected record type 0x%02x for 12KB ClientHello", firstResp[0])
-	}
-	_, _ = io.Copy(io.Discard, largeConn)
 
 	// 3. Non-matching SNI must fall back cleanly WITHOUT calling guard.Fail(ip) (no self-ban).
 	testPublicIP := netip.MustParseAddr("203.0.113.77")
@@ -261,6 +948,350 @@ func TestRealityHandshakeTimeoutLargeHelloAndNoSelfBan(t *testing.T) {
 		t.Fatal("public client IP was banned after non-matching SNI fallbacks")
 	}
 	guard.Release(testPublicIP)
+}
+
+func TestVLESSSlowPOSTFallbackDoesNotHang(t *testing.T) {
+	// Start a fallback TCP server that reads incoming request bytes until closed.
+	fbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fbLn.Close() })
+	go func() {
+		for {
+			c, err := fbLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	lim := testLimits()
+	lim.HandshakeTimeout.Duration = 200 * time.Millisecond
+	lim.IdleTimeout.Duration = 5 * time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	vh, err := newVLESSHandler(ListenerConfig{
+		Passwords: []string{"a5e18239-6523-446f-b258-2e06180632a7"},
+		Fallback:  fbLn.Addr().String(),
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		defer c2.Close()
+		vh.handle(context.Background(), c2)
+	}()
+
+	// Send HTTP POST headers declaring a 64KB body, then stall forever without sending the body.
+	_, err = c1.Write([]byte("POST /slow HTTP/1.1\r\nHost: example.com\r\nContent-Length: 65536\r\n\r\n"))
+	if err != nil {
+		t.Fatalf("write slow POST headers: %v", err)
+	}
+
+	select {
+	case <-done:
+		elapsed := time.Since(start)
+		if elapsed >= 1500*time.Millisecond {
+			t.Fatalf("VLESS slow-POST fallback took too long (%v), expected ~200ms HandshakeTimeout", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		_ = c1.Close()
+		t.Fatal("VLESS slow-POST fallback hung forever instead of timing out within HandshakeTimeout")
+	}
+}
+
+func TestShadowsocksConcurrentUDPBurstAndConnPoolCleanup(t *testing.T) {
+	_, echoUDP := startEchoUDP(t)
+	lim := testLimits()
+	lim.IdleTimeout.Duration = 2 * time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+	udpMgr := NewUDPManager(out, 5*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	sh := newSSHandler(ListenerConfig{
+		Type:     "shadowsocks",
+		Method:   "aes-256-gcm",
+		Password: "burst-test-password-2026",
+	}, out, guard, lim, udpMgr)
+
+	// 1. Test ssConn buffer pool cleanup, double-Close safety, and concurrent Close while Read is blocked.
+	p1, p2 := net.Pipe()
+	sc := newSSConn(p1, sh.key, newReplayFilter(128))
+	if sc.rbuf == nil || sc.wbuf == nil {
+		t.Fatal("expected newSSConn to acquire pooled rbuf and wbuf")
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		_, rerr := sc.Read(buf)
+		readDone <- rerr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	_ = sc.Close()
+	_ = sc.Close() // double Close must be a safe no-op without double-Put
+	_ = p2.Close()
+	select {
+	case rerr := <-readDone:
+		if rerr == nil {
+			t.Fatal("expected blocked Read to fail after concurrent Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked ssConn.Read did not unblock after Close")
+	}
+	if sc.rbuf != nil || sc.wbuf != nil {
+		t.Fatal("expected ssConn rbuf and wbuf to be nil after Close returns them to pool")
+	}
+
+	// 1b. Test SS TCP auth-failure bounded 64KB drain (no unbounded bandwidth amplification).
+	{
+		c1, c2 := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer c2.Close()
+			sh.handle(context.Background(), c2)
+		}()
+		_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+		// Send 128KB of invalid ciphertext; server must stop draining after ~64KB and close c2.
+		garbage := bytes.Repeat([]byte{0x5a}, 128*1024)
+		written, werr := c1.Write(garbage)
+		_ = c1.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ss auth-failure handler did not exit after bounded drain")
+		}
+		// Header read consumes keyLen+2+ssTag (50B) + LimitReader caps drain at 64KB -> total < 128KB.
+		if werr == nil && written == len(garbage) {
+			t.Fatalf("expected bounded 64KB drain to close connection before consuming all %d bytes", len(garbage))
+		}
+	}
+
+	// 2. Test ssIsBanned does not alter Guard's connection counter or global sem.
+	bannedIP := netip.MustParseAddr("198.51.100.55")
+	limBan := testLimits()
+	limBan.MaxConns = 1
+	limBan.MaxConnsPerIP = 1
+	limBan.BanAfterFailures = 1
+	gBan := NewGuard(limBan)
+	defer gBan.Close()
+	if ssIsBanned(gBan, bannedIP) {
+		t.Fatal("clean IP should not be banned")
+	}
+	gBan.Fail(bannedIP)
+	if !ssIsBanned(gBan, bannedIP) {
+		t.Fatal("failed IP should be reported banned by ssIsBanned")
+	}
+	if len(gBan.sem) != 0 || len(gBan.conns) != 0 {
+		t.Fatalf("ssIsBanned must not mutate sem (%d) or conns (%d)", len(gBan.sem), len(gBan.conns))
+	}
+
+	// 3. Test ServeUDP concurrent burst across multiple clients and clean worker shutdown on ctx.Done().
+	uLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvAddr := uLn.LocalAddr().(*net.UDPAddr)
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		sh.ServeUDP(ctx, uLn)
+	}()
+
+	const numClients = 8
+	const pktsPerClient = 8
+	dstHdr := addrBytes(t, echoUDP)
+	var wg sync.WaitGroup
+	errCh := make(chan error, numClients)
+
+	for ci := 0; ci < numClients; ci++ {
+		wg.Add(1)
+		go func(clientIdx int) {
+			defer wg.Done()
+			cUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer cUDP.Close()
+
+			wantMsgs := make(map[string]bool, pktsPerClient)
+			for pi := 0; pi < pktsPerClient; pi++ {
+				msg := fmt.Sprintf("ss-burst-c%d-p%d", clientIdx, pi)
+				wantMsgs[msg] = true
+				salt := make([]byte, len(sh.key))
+				_, _ = rand.Read(salt)
+				aead := newGCM(sh.key, salt)
+				var nonce [12]byte
+				plain := append(append([]byte(nil), dstHdr...), msg...)
+				pkt := aead.Seal(salt, nonce[:], plain, nil)
+				if _, err := cUDP.WriteToUDP(pkt, srvAddr); err != nil {
+					errCh <- err
+					return
+				}
+			}
+
+			rbuf := make([]byte, 2048)
+			for len(wantMsgs) > 0 {
+				_ = cUDP.SetReadDeadline(time.Now().Add(3 * time.Second))
+				n, _, err := cUDP.ReadFromUDP(rbuf)
+				if err != nil {
+					errCh <- fmt.Errorf("client %d missing %d replies: %w", clientIdx, len(wantMsgs), err)
+					return
+				}
+				if n <= len(sh.key)+ssTag {
+					errCh <- fmt.Errorf("client %d short packet: %d", clientIdx, n)
+					return
+				}
+				respAead := newGCM(sh.key, rbuf[:len(sh.key)])
+				var respNonce [12]byte
+				dec, err := respAead.Open(nil, respNonce[:], rbuf[len(sh.key):n], nil)
+				if err != nil {
+					errCh <- fmt.Errorf("client %d decrypt failed: %w", clientIdx, err)
+					return
+				}
+				_, _, off, err := parseAddrBytes(dec)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				delete(wantMsgs, string(dec[off:]))
+			}
+		}(ci)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent SS UDP burst failed: %v", err)
+	}
+
+	// Cancel context WITHOUT closing uLn first — ServeUDP watcher must interrupt ReadFromUDP and exit cleanly.
+	cancel()
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		_ = uLn.Close()
+		t.Fatal("ServeUDP did not shut down cleanly after ctx cancellation")
+	}
+	_ = uLn.Close()
+}
+
+func TestSocks5UDPAssociateNonTCPConnNoPanic(t *testing.T) {
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+	udpMgr := NewUDPManager(out, 5*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	h := &socks5Handler{
+		out:    out,
+		guard:  guard,
+		lim:    lim,
+		udpMgr: udpMgr,
+	}
+
+	// net.Pipe() has LocalAddr() of type net.pipeAddr (NOT *net.TCPAddr)
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c2.Close()
+		h.handle(context.Background(), c2)
+	}()
+
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	// SOCKS5 no-auth greeting
+	if _, err := c1.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	methodResp := make([]byte, 2)
+	if _, err := io.ReadFull(c1, methodResp); err != nil || methodResp[1] != 0 {
+		t.Fatalf("unexpected method reply: %v, err=%v", methodResp, err)
+	}
+	// UDP ASSOCIATE (cmd 0x03)
+	if _, err := c1.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(c1, rep); err != nil {
+		t.Fatalf("expected SOCKS5 error reply instead of panic/EOF: %v", err)
+	}
+	if rep[0] != 5 || rep[1] != 0x01 {
+		t.Fatalf("expected SOCKS5 general failure 0x01, got %v", rep)
+	}
+	<-done
+}
+
+func TestGenerateClientConfigsRealityKeysAndNoFakeTLS(t *testing.T) {
+	// 1. Missing both PublicKey and PrivateKey MUST NOT generate a throwaway random pbk link.
+	cfgMissing := &Config{
+		Listeners: []ListenerConfig{
+			{
+				Type:      "vless",
+				Listen:    ":443",
+				Passwords: []string{"a5e18239-6523-446f-b258-2e06180632a7"},
+				Reality: &RealityConfig{
+					Dest:        "www.microsoft.com:443",
+					ServerNames: []string{"www.microsoft.com"},
+					ShortIDs:    []string{"0123456789abcdef"},
+				},
+			},
+		},
+	}
+	outMissing := GenerateClientConfigs(cfgMissing, ExportOptions{PublicHost: "198.51.100.10"})
+	if strings.Contains(outMissing, "security=reality") {
+		t.Fatalf("must not export throwaway Reality link when no key is configured:\n%s", outMissing)
+	}
+	if strings.Contains(outMissing, "allowInsecure=1") {
+		t.Fatalf("must not export fake allowInsecure TLS link for Reality listener:\n%s", outMissing)
+	}
+
+	// 2. Valid PrivateKey derives exact PublicKey and emits ONLY valid Reality link (no bogus VLESS-TLS duplicate).
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgValid := &Config{
+		Listeners: []ListenerConfig{
+			{
+				Type:      "vless",
+				Listen:    ":443",
+				Passwords: []string{"a5e18239-6523-446f-b258-2e06180632a7"},
+				Reality: &RealityConfig{
+					Dest:        "www.microsoft.com:443",
+					ServerNames: []string{"www.microsoft.com"},
+					PrivateKey:  priv,
+					ShortIDs:    []string{"0123456789abcdef"},
+				},
+			},
+		},
+	}
+	outValid := GenerateClientConfigs(cfgValid, ExportOptions{PublicHost: "198.51.100.10"})
+	wantParam := "security=reality&sni=www.microsoft.com&fp=chrome&pbk=" + pub + "&sid=0123456789abcdef"
+	if !strings.Contains(outValid, wantParam) {
+		t.Fatalf("missing expected derived pbk reality URI (%q) in:\n%s", wantParam, outValid)
+	}
+	if strings.Contains(outValid, "#mproxy-VLESS-TLS") || strings.Contains(outValid, "allowInsecure=1") {
+		t.Fatalf("must not emit misleading allowInsecure TLS duplicate for Reality listener:\n%s", outValid)
+	}
 }
 
 func TestGenerateClientConfigsClashHy2DirectAndPortHop(t *testing.T) {

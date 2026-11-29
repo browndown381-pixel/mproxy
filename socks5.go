@@ -102,8 +102,16 @@ func (h *socks5Handler) handle(ctx context.Context, c net.Conn) {
 }
 
 func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
+	if h.udpMgr == nil {
+		replySocks5(c, 0x01, "0.0.0.0", 0)
+		return
+	}
 	// 为该客户端分配 UDP 中继套接字
-	localTCPAddr := c.LocalAddr().(*net.TCPAddr)
+	localTCPAddr, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok || localTCPAddr == nil {
+		replySocks5(c, 0x01, "0.0.0.0", 0)
+		return
+	}
 	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: localTCPAddr.IP, Port: 0})
 	if err != nil {
 		replySocks5(c, 0x01, "0.0.0.0", 0)
@@ -116,7 +124,9 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 	if localTCPAddr.IP.IsUnspecified() {
 		if remoteTCP, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 			if probeConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: remoteTCP.IP, Port: 1}); err == nil {
-				bindIP = probeConn.LocalAddr().(*net.UDPAddr).IP.String()
+				if probeAddr, ok := probeConn.LocalAddr().(*net.UDPAddr); ok {
+					bindIP = probeAddr.IP.String()
+				}
 				probeConn.Close()
 			} else {
 				bindIP = "127.0.0.1"

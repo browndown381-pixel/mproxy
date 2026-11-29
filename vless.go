@@ -107,7 +107,11 @@ func isHTTPMethodPrefix(b []byte) bool {
 
 func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 	ip := addrOf(c)
-	_ = c.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = c.SetDeadline(time.Now().Add(hsTimeout))
 	br := acquireReader(c)
 	defer releaseReader(br)
 
@@ -129,15 +133,24 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 				if uErr != nil {
 					return
 				}
+				defer wsC.Close()
 				h.handle(ctx, wsC)
 				return
 			}
 			// 普通浏览器访问 HTTPS 伪装站，透明转发已解析请求，不触发封禁
+			// 保持有界截止时间覆盖 req.Write(fb) 全过程，防止慢速 POST Body 攻击永久挂死协程
 			if h.fallback != "" {
 				d := net.Dialer{Timeout: 3 * time.Second}
 				if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
+					deadline := time.Now().Add(hsTimeout)
+					_ = c.SetDeadline(deadline)
+					_ = fb.SetDeadline(deadline)
+					if wErr := req.Write(fb); wErr != nil {
+						_ = fb.Close()
+						return
+					}
 					_ = c.SetDeadline(time.Time{})
-					_ = req.Write(fb)
+					_ = fb.SetDeadline(time.Time{})
 					relay(&bufConn{Conn: c, r: br}, fb, h.lim.IdleTimeout.Duration)
 					return
 				}
@@ -181,8 +194,16 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 		if h.fallback != "" {
 			d := net.Dialer{Timeout: 3 * time.Second}
 			if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
-				_, _ = fb.Write([]byte{ver})
-				_, _ = fb.Write(reqUUID[:])
+				_ = fb.SetWriteDeadline(time.Now().Add(hsTimeout))
+				if _, wErr := fb.Write([]byte{ver}); wErr != nil {
+					_ = fb.Close()
+					return
+				}
+				if _, wErr := fb.Write(reqUUID[:]); wErr != nil {
+					_ = fb.Close()
+					return
+				}
+				_ = fb.SetWriteDeadline(time.Time{})
 				_ = c.SetDeadline(time.Time{})
 				relay(&bufConn{Conn: c, r: br}, fb, h.lim.IdleTimeout.Duration)
 			}
@@ -352,6 +373,9 @@ func (h *vlessHandler) handleVLESSUDP(ctx context.Context, c net.Conn, br *bufio
 			defer writeMu.Unlock()
 			_ = c.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
 			_, err := c.Write(pkt)
+			if err == nil {
+				_ = c.SetWriteDeadline(time.Time{})
+			}
 			return err
 		})
 	}
@@ -468,6 +492,9 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, br *bufi
 			defer writeMu.Unlock()
 			_ = c.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
 			_, err := c.Write(frame)
+			if err == nil {
+				_ = c.SetWriteDeadline(time.Time{})
+			}
 			return err
 		})
 	}

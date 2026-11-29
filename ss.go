@@ -13,8 +13,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
+	"net/netip"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -22,11 +23,44 @@ import (
 var ssMethods = map[string]int{"aes-128-gcm": 16, "aes-256-gcm": 32}
 
 const (
-	ssTag      = 16
-	ssMaxChunk = 0x3FFF
+	ssTag                = 16
+	ssMaxChunk           = 0x3FFF
+	ssReadBufSize        = ssMaxChunk + ssTag
+	ssWriteBufSize       = 32 + 2 + ssTag + ssMaxChunk + ssTag
+	ssAuthFailDrainLimit = 64 * 1024
+	ssUDPSocketBufBytes  = 4 * 1024 * 1024
+	ssUDPQueueSize       = 512
 )
 
-var errSSAuth = errors.New("shadowsocks: auth failed")
+var (
+	errSSAuth = errors.New("shadowsocks: auth failed")
+
+	ssReadBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, ssReadBufSize)
+			return &b
+		},
+	}
+
+	ssWriteBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, ssWriteBufSize)
+			return &b
+		},
+	}
+
+	ssUDPPacketPool = sync.Pool{
+		New: func() any {
+			return &ssUDPPacket{}
+		},
+	}
+)
+
+type ssUDPPacket struct {
+	buf        *[]byte
+	n          int
+	clientAddr net.UDPAddr
+}
 
 // ssMasterKey 使用 EVP_BytesToKey (MD5) 派生主密钥，兼容标准 SS 客户端
 func ssMasterKey(password string, n int) []byte {
@@ -105,19 +139,25 @@ func (f *replayFilter) seen(salt []byte) bool {
 	return false
 }
 
-// ssConn 服务端 Shadowsocks TCP AEAD 连接包装
+// ssConn 服务端 Shadowsocks TCP AEAD 连接包装（读写缓冲由 sync.Pool 复用，Close 安全归还）
 type ssConn struct {
 	net.Conn
 	key    []byte
 	replay *replayFilter
 
+	rmu    sync.Mutex
 	dec    cipher.AEAD
 	dnonce [12]byte
-	rbuf   []byte
+	rbuf   *[]byte
 	left   []byte
+
+	wmu    sync.Mutex
 	enc    cipher.AEAD
 	enonce [12]byte
-	wbuf   []byte
+	wbuf   *[]byte
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newSSConn(c net.Conn, key []byte, rf *replayFilter) *ssConn {
@@ -125,19 +165,29 @@ func newSSConn(c net.Conn, key []byte, rf *replayFilter) *ssConn {
 		Conn:   c,
 		key:    key,
 		replay: rf,
-		rbuf:   make([]byte, ssMaxChunk+ssTag),
-		wbuf:   make([]byte, len(key)+2+ssTag+ssMaxChunk+ssTag),
+		rbuf:   ssReadBufPool.Get().(*[]byte),
+		wbuf:   ssWriteBufPool.Get().(*[]byte),
 	}
 }
 
 func (c *ssConn) Read(p []byte) (int, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+
+	if c.rbuf == nil {
+		return 0, net.ErrClosed
+	}
 	if len(c.left) > 0 {
 		n := copy(p, c.left)
 		c.left = c.left[n:]
+		if len(c.left) == 0 {
+			c.left = nil
+		}
 		return n, nil
 	}
+	rb := *c.rbuf
 	if c.dec == nil {
-		salt := make([]byte, len(c.key))
+		salt := rb[:len(c.key)]
 		if _, err := io.ReadFull(c.Conn, salt); err != nil {
 			return 0, err
 		}
@@ -146,7 +196,7 @@ func (c *ssConn) Read(p []byte) (int, error) {
 		}
 		c.dec = newGCM(c.key, salt)
 	}
-	lb := c.rbuf[:2+ssTag]
+	lb := rb[:2+ssTag]
 	if _, err := io.ReadFull(c.Conn, lb); err != nil {
 		return 0, err
 	}
@@ -159,7 +209,7 @@ func (c *ssConn) Read(p []byte) (int, error) {
 	if n == 0 {
 		return 0, errSSAuth
 	}
-	pb := c.rbuf[:n+ssTag]
+	pb := rb[:n+ssTag]
 	if _, err := io.ReadFull(c.Conn, pb); err != nil {
 		return 0, err
 	}
@@ -174,11 +224,19 @@ func (c *ssConn) Read(p []byte) (int, error) {
 }
 
 func (c *ssConn) Write(p []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+
+	if c.wbuf == nil {
+		return 0, net.ErrClosed
+	}
+	wb := *c.wbuf
 	total := 0
 	for len(p) > 0 {
-		out := c.wbuf[:0]
+		out := wb[:0]
 		if c.enc == nil {
-			salt := make([]byte, len(c.key))
+			var saltArr [32]byte
+			salt := saltArr[:len(c.key)]
 			if _, err := rand.Read(salt); err != nil {
 				return total, err
 			}
@@ -204,9 +262,57 @@ func (c *ssConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+func (c *ssConn) Close() error {
+	c.closeOnce.Do(func() {
+		// 先关闭底层连接以立即唤醒阻塞中的 Read/Write，再加锁安全归还缓冲池，杜绝并发竞态与二次归还
+		if c.Conn != nil {
+			c.closeErr = c.Conn.Close()
+		}
+		c.rmu.Lock()
+		if c.rbuf != nil {
+			c.left = nil
+			ssReadBufPool.Put(c.rbuf)
+			c.rbuf = nil
+		}
+		c.rmu.Unlock()
+
+		c.wmu.Lock()
+		if c.wbuf != nil {
+			ssWriteBufPool.Put(c.wbuf)
+			c.wbuf = nil
+		}
+		c.wmu.Unlock()
+	})
+	return c.closeErr
+}
+
 func (c *ssConn) CloseWrite() error {
 	closeWrite(c.Conn)
 	return nil
+}
+
+// ssIsBanned 轻量级 UDP 黑名单检查：仅检测 Guard 信任白名单与封禁记录，不修改连接计数或全局并发信号量
+func ssIsBanned(g *Guard, ip netip.Addr) bool {
+	if g == nil || !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if isTrustedProxyPeer(ip) {
+		return false
+	}
+	now := time.Now()
+	g.mu.Lock()
+	if until, ok := g.trusted[ip]; ok && now.Before(until) {
+		g.mu.Unlock()
+		return false
+	}
+	f := g.fails[ip]
+	banned := f != nil && now.Before(f.until)
+	g.mu.Unlock()
+	if banned {
+		stats.Banned.Add(1)
+	}
+	return banned
 }
 
 type ssHandler struct {
@@ -231,21 +337,34 @@ func newSSHandler(lc ListenerConfig, out *Outbound, g *Guard, lim Limits, udpMgr
 
 func (h *ssHandler) handle(ctx context.Context, raw net.Conn) {
 	ip := addrOf(raw)
-	_ = raw.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
 	sc := newSSConn(raw, h.key, h.replay)
+	defer sc.Close()
 	host, port, err := readAddr(sc)
 	if err != nil {
 		if errors.Is(err, errSSAuth) || errors.Is(err, errBadAddr) {
-			// 认证失败时引入随机化延时吞噬，杜绝固定时长定时指纹特征
-			h.guard.Fail(ip)
-			randDelay, _ := rand.Int(rand.Reader, big.NewInt(6))
-			_ = raw.SetDeadline(time.Now().Add(time.Duration(3+randDelay.Int64()) * time.Second))
-			_, _ = io.Copy(io.Discard, raw)
+			// 认证失败时设置空闲读超时并有界吸收最多 64KB 数据，等待对端关闭或空闲超时，消除主动断连时间指纹与带宽放大
+			if h.guard != nil {
+				h.guard.Fail(ip)
+			}
+			idleTimeout := h.lim.IdleTimeout.Duration
+			if idleTimeout <= 0 {
+				idleTimeout = 5 * time.Minute
+			}
+			_ = raw.SetDeadline(time.Time{})
+			_ = raw.SetReadDeadline(time.Now().Add(idleTimeout))
+			_, _ = io.Copy(io.Discard, io.LimitReader(raw, ssAuthFailDrainLimit))
 		}
 		return
 	}
-	h.guard.AuthSuccess(ip)
-	dctx, cancel := context.WithTimeout(ctx, h.lim.HandshakeTimeout.Duration)
+	if h.guard != nil {
+		h.guard.AuthSuccess(ip)
+	}
+	dctx, cancel := context.WithTimeout(ctx, hsTimeout)
 	up, err := h.out.Dial(dctx, host, port)
 	cancel()
 	if err != nil {
@@ -255,12 +374,111 @@ func (h *ssHandler) handle(ctx context.Context, raw net.Conn) {
 	relay(sc, up, h.lim.IdleTimeout.Duration)
 }
 
-// ServeUDP 开启 Shadowsocks 原生 AEAD UDP 服务监听
+func (h *ssHandler) handleUDPPacket(ctx context.Context, ln *net.UDPConn, pkt *ssUDPPacket) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("panic in ss udp handler", "panic", r)
+		}
+		if pkt.buf != nil {
+			udpBufPool.Put(pkt.buf)
+			pkt.buf = nil
+		}
+		ssUDPPacketPool.Put(pkt)
+	}()
+
+	if ctx.Err() != nil || pkt.buf == nil {
+		return
+	}
+
+	keyLen := len(h.key)
+	buf := (*pkt.buf)[:pkt.n]
+	if len(buf) <= keyLen+ssTag {
+		return
+	}
+
+	clientIP := netIPToAddr(pkt.clientAddr.IP)
+	salt := buf[:keyLen]
+	if h.replay.seen(salt) {
+		return // 重放攻击防范
+	}
+
+	aead := newGCM(h.key, salt)
+	var nonce [12]byte
+	// 严格使用 buf[keyLen:keyLen] (即 ciphertext[:0]) 原地解密，避免与前置 salt 产生非对齐内存重叠导致 Go cipher.AEAD panic
+	plain, err := aead.Open(buf[keyLen:keyLen], nonce[:], buf[keyLen:], nil)
+	if err != nil {
+		if h.guard != nil {
+			h.guard.Fail(clientIP)
+		}
+		return
+	}
+	if h.guard != nil {
+		h.guard.AuthSuccess(clientIP)
+	}
+
+	tHost, tPort, offset, err := parseAddrBytes(plain)
+	if err != nil {
+		return
+	}
+	payload := make([]byte, len(plain[offset:]))
+	copy(payload, plain[offset:])
+	cAddr := pkt.clientAddr
+
+	clientKey := fmt.Sprintf("ss:%s", cAddr.String())
+	_ = h.udpMgr.SendPacket(clientKey, tHost, tPort, payload, func(respHost string, respPort int, respPayload []byte) error {
+		respAddrHeader, err := writeAddr(nil, respHost, respPort)
+		if err != nil {
+			return err
+		}
+		respPlain := append(respAddrHeader, respPayload...)
+
+		respSalt := make([]byte, keyLen)
+		if _, err := rand.Read(respSalt); err != nil {
+			return err
+		}
+		respAead := newGCM(h.key, respSalt)
+		var respNonce [12]byte
+
+		ciphertext := respAead.Seal(respSalt, respNonce[:], respPlain, nil)
+		_, err = ln.WriteToUDP(ciphertext, &cAddr)
+		return err
+	})
+}
+
+// ServeUDP 开启 Shadowsocks 原生 AEAD UDP 服务监听（有界多协程并行加解密与转发）
 // 数据包结构: [Salt (key_len bytes)] [Encrypted Payload (SOCKS5 Addr + Data)]
 func (h *ssHandler) ServeUDP(ctx context.Context, ln *net.UDPConn) {
-	bp := udpBufPool.Get().(*[]byte)
-	defer udpBufPool.Put(bp)
-	buf := *bp
+	_ = ln.SetReadBuffer(ssUDPSocketBufBytes)
+	_ = ln.SetWriteBuffer(ssUDPSocketBufBytes)
+
+	workers := max(2, min(runtime.GOMAXPROCS(0)*2, 16))
+	jobs := make(chan *ssUDPPacket, ssUDPQueueSize)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for pkt := range jobs {
+				h.handleUDPPacket(ctx, ln, pkt)
+			}
+		}()
+	}
+
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ln.SetReadDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
+
+	defer func() {
+		close(stopWatch)
+		close(jobs)
+		wg.Wait()
+	}()
 
 	keyLen := len(h.key)
 	var backoff time.Duration
@@ -272,8 +490,10 @@ func (h *ssHandler) ServeUDP(ctx context.Context, ln *net.UDPConn) {
 		default:
 		}
 
-		n, clientAddr, err := ln.ReadFromUDP(buf)
+		bp := udpBufPool.Get().(*[]byte)
+		n, clientAddr, err := ln.ReadFromUDP(*bp)
 		if err != nil {
+			udpBufPool.Put(bp)
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
@@ -290,67 +510,30 @@ func (h *ssHandler) ServeUDP(ctx context.Context, ln *net.UDPConn) {
 			continue
 		}
 		backoff = 0
-		clientIP := netIPToAddr(clientAddr.IP)
-		if !h.guard.Acquire(clientIP) {
-			continue
-		}
 
 		if n <= keyLen+ssTag {
-			h.guard.Release(clientIP)
+			udpBufPool.Put(bp)
 			continue
 		}
 
-		salt := buf[:keyLen]
-		if h.replay.seen(salt) {
-			h.guard.Release(clientIP)
-			continue // 重放攻击防范
-		}
-
-		aead := newGCM(h.key, salt)
-		var nonce [12]byte
-		// 严格使用 buf[keyLen:keyLen] (即 ciphertext[:0]) 原地解密，避免与前置 salt 产生非对齐内存重叠导致 Go cipher.AEAD panic
-		plain, err := aead.Open(buf[keyLen:keyLen], nonce[:], buf[keyLen:n], nil)
-		if err != nil {
-			h.guard.Fail(clientIP)
-			h.guard.Release(clientIP)
+		clientIP := netIPToAddr(clientAddr.IP)
+		if ssIsBanned(h.guard, clientIP) {
+			udpBufPool.Put(bp)
 			continue
 		}
-		h.guard.AuthSuccess(clientIP)
-		h.guard.Release(clientIP)
 
-		tHost, tPort, offset, err := parseAddrBytes(plain)
-		if err != nil {
-			continue
+		pkt := ssUDPPacketPool.Get().(*ssUDPPacket)
+		pkt.buf = bp
+		pkt.n = n
+		pkt.clientAddr = *clientAddr
+
+		select {
+		case jobs <- pkt:
+		default:
+			// 队列满时优雅丢包并回收缓冲，避免阻塞 ReadFromUDP
+			pkt.buf = nil
+			udpBufPool.Put(bp)
+			ssUDPPacketPool.Put(pkt)
 		}
-		payload := make([]byte, len(plain[offset:]))
-		copy(payload, plain[offset:])
-		cAddr := *clientAddr
-
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Error("panic in ss udp handler", "panic", r)
-				}
-			}()
-			clientKey := fmt.Sprintf("ss:%s", cAddr.String())
-			_ = h.udpMgr.SendPacket(clientKey, tHost, tPort, payload, func(respHost string, respPort int, respPayload []byte) error {
-				respAddrHeader, err := writeAddr(nil, respHost, respPort)
-				if err != nil {
-					return err
-				}
-				respPlain := append(respAddrHeader, respPayload...)
-
-				respSalt := make([]byte, keyLen)
-				if _, err := rand.Read(respSalt); err != nil {
-					return err
-				}
-				respAead := newGCM(h.key, respSalt)
-				var respNonce [12]byte
-
-				ciphertext := respAead.Seal(respSalt, respNonce[:], respPlain, nil)
-				_, err = ln.WriteToUDP(ciphertext, &cAddr)
-				return err
-			})
-		}()
 	}
 }

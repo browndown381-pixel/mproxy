@@ -129,31 +129,24 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 				if len(l.Reality.ShortIDs) > 0 {
 					sid = l.Reality.ShortIDs[0]
 				}
-				pubKey := l.Reality.PublicKey
-				if pubKey == "" && l.Reality.PrivateKey != "" {
-					if rawPriv, err := base64.RawURLEncoding.DecodeString(l.Reality.PrivateKey); err == nil {
+				pubKey := strings.TrimSpace(l.Reality.PublicKey)
+				if pubKey == "" && strings.TrimSpace(l.Reality.PrivateKey) != "" {
+					if rawPriv, err := decodeRealityKey(l.Reality.PrivateKey); err == nil {
 						if privKey, err := ecdh.X25519().NewPrivateKey(rawPriv); err == nil {
 							pubKey = base64.RawURLEncoding.EncodeToString(privKey.PublicKey().Bytes())
 						}
 					}
 				}
 				if pubKey == "" {
-					_, pub, _ := GenerateX25519Keypair()
-					pubKey = pub
+					sb.WriteString(fmt.Sprintf("[VLESS Reality 节点 #%d 已跳过: 未配置有效的 reality.public_key / reality.private_key，请先运行 `mproxy -keygen` 并填入配置]\n\n", i+1))
+					continue
 				}
 
-				// VLESS + Reality 标准 URI (注入真实合法公钥 pbk，彻底消除 REPLACE_WITH_REALITY_PUBKEY 占位符)
+				// VLESS + Reality 标准 URI（仅导出有效 REALITY 节点，不再导出无法通过 REALITY 鉴权的无效 allowInsecure TLS 重复链接）
 				link := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#mproxy-VLESS-Reality",
 					uuid, directHost, port, sni, pubKey, sid)
 				sb.WriteString(fmt.Sprintf("[VLESS Reality 节点 (免域名强抗封锁)]\n%s\n\n", link))
 				rawLinks = append(rawLinks, link)
-
-				// 同时导出标准 VLESS + TLS 节点（全平台 100% 极速通畅，免证书配置）
-				tlsSNI := safeSNI(host)
-				tlsLink := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&allowInsecure=1&sni=%s&type=tcp#mproxy-VLESS-TLS",
-					uuid, directHost, port, tlsSNI)
-				sb.WriteString(fmt.Sprintf("[VLESS TLS 节点 (全平台秒通)]\n%s\n\n", tlsLink))
-				rawLinks = append(rawLinks, tlsLink)
 
 				clashProxies = append(clashProxies, map[string]any{
 					"name":               fmt.Sprintf("VLESS-Reality-%d", i+1),

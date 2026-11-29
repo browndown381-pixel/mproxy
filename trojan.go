@@ -231,6 +231,9 @@ func (h *trojanHandler) handleTrojanUDP(ctx context.Context, tc net.Conn, br *bu
 			defer writeMu.Unlock()
 			_ = tc.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
 			_, err = tc.Write(pkt)
+			if err == nil {
+				_ = tc.SetWriteDeadline(time.Time{})
+			}
 			return err
 		})
 	}
