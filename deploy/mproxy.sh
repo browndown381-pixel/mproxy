@@ -181,10 +181,11 @@ apply_cert() {
         ~/.acme.sh/acme.sh --install-cert -d "$domain" --ecc \
             --fullchain-file /etc/mproxy/cert.pem \
             --key-file /etc/mproxy/key.pem \
-            --reloadcmd "systemctl restart mproxy"
+            --reloadcmd "true"
 
         echo -e "\n${GREEN}[成功] 权威 SSL 证书已成功申请并安装至 /etc/mproxy/！${PLAIN}"
         echo -e "${GREEN}[成功] 已自动添加证书续期定时任务（每天自动检查，到期前自动续约）。${PLAIN}"
+        echo -e "${CYAN}[提示] mproxy 内置证书热加载机制：后续证书续期后将在 60 秒内自动重载新证书，无需重启服务、不会断开现有连接。${PLAIN}"
 
         systemctl start "$SERVICE_NAME"
         echo -e "\n${CYAN}正在生成使用域名 ($domain) 的全新正规证书节点配置:${PLAIN}\n"
@@ -200,6 +201,7 @@ enable_bbr() {
     check_root
     echo -e "${CYAN}正在开启 Linux BBR 拥塞控制算法与网络调优...${PLAIN}"
     cat > /etc/sysctl.d/99-mproxy.conf << 'EOF'
+# /etc/sysctl.d/99-mproxy.conf  —— 执行 sysctl --system 生效
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 8192
@@ -209,6 +211,7 @@ net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_mtu_probing = 1
 net.ipv4.ip_local_port_range = 10240 65535
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
@@ -216,6 +219,8 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 net.netfilter.nf_conntrack_max = 262144
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
@@ -236,12 +241,29 @@ generate_keys() {
 manage_port_hop() {
     check_root
     echo -e "${CYAN}--- UDP 端口跳跃转发规则管理 (20000:50000 -> 8443) ---${PLAIN}"
-    if iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null; then
-        echo -e "当前状态: ${GREEN}已生效 (Active)${PLAIN}"
+    local v4_active=0
+    local v6_active=0
+    if command -v iptables >/dev/null 2>&1 && iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null; then
+        v4_active=1
+    fi
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null; then
+        v6_active=1
+    fi
+    if [[ $v4_active -eq 1 || $v6_active -eq 1 ]]; then
+        local v4_status="${YELLOW}未生效${PLAIN}"
+        local v6_status="${YELLOW}未生效${PLAIN}"
+        [[ $v4_active -eq 1 ]] && v4_status="${GREEN}已生效${PLAIN}"
+        [[ $v6_active -eq 1 ]] && v6_status="${GREEN}已生效${PLAIN}"
+        echo -e "当前状态: IPv4 ${v4_status} | IPv6 ${v6_status}"
         echo -e "${YELLOW}是否需要移除该规则？[y/N]: ${PLAIN}\c"
         read -r choice
         if [[ "$choice" =~ ^[Yy]$ ]]; then
-            iptables -t nat -D PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -t nat -D PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+            fi
+            if command -v ip6tables >/dev/null 2>&1; then
+                ip6tables -t nat -D PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+            fi
             echo -e "${GREEN}[成功] 已移除 UDP 端口跳跃规则。${PLAIN}"
         fi
     else
@@ -250,8 +272,15 @@ manage_port_hop() {
         read -r choice
         choice=${choice:-Y}
         if [[ "$choice" =~ ^[Yy]$ ]]; then
-            iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
-            echo -e "${GREEN}[成功] 已成功开启 UDP 20000:50000 -> 8443 端口跳跃！${PLAIN}"
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
+                iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+            fi
+            if command -v ip6tables >/dev/null 2>&1; then
+                ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
+                ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+            fi
+            echo -e "${GREEN}[成功] 已成功开启 UDP 20000:50000 -> 8443 端口跳跃 (IPv4/IPv6)！${PLAIN}"
         fi
     fi
 }

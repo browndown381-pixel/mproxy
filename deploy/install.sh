@@ -186,20 +186,14 @@ if [[ ! -f /etc/mproxy/config.json ]]; then
     HY2_PW=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
     SS_PW=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
     SOCKS_PW=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 12)
-
-    # 生成 Reality X25519 密钥对与 short_id
-    KEYGEN_OUT=$(/usr/local/bin/mproxy-core -keygen 2>/dev/null || true)
-    REALITY_PRIV=$(echo "$KEYGEN_OUT" | awk '/PrivateKey:/ {print $2}')
-    REALITY_PUB=$(echo "$KEYGEN_OUT" | awk '/PublicKey:/ {print $2}')
-    REALITY_SID=$(echo "$KEYGEN_OUT" | awk '/ShortID:/ {print $2}')
-    if [[ -z "$REALITY_SID" ]]; then
-        REALITY_SID=$(openssl rand -hex 8)
-    fi
+    SUB_TOKEN=$(openssl rand -hex 16)
+    # 如需额外配置 Reality 监听器，可执行 mproxy keygen 生成 X25519 密钥对与 short_id
 
     cat > /etc/mproxy/config.json << EOF
 {
   "log_level": "info",
   "metrics_listen": "127.0.0.1:9090",
+  "sub_token": "${SUB_TOKEN}",
   "limits": {
     "max_conns": 20000,
     "max_conns_per_ip": 512,
@@ -289,6 +283,7 @@ fi
 # 6. 配置网络内核调优 (BBR & TCP Fast Open)
 echo -e "${GREEN}[5/7]${PLAIN} 开启 BBR 拥塞控制算法与网络内核优化..."
 cat > /etc/sysctl.d/99-mproxy.conf << 'EOF'
+# /etc/sysctl.d/99-mproxy.conf  —— 执行 sysctl --system 生效
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 8192
@@ -298,6 +293,7 @@ net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_mtu_probing = 1
 net.ipv4.ip_local_port_range = 10240 65535
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
@@ -305,6 +301,8 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 131072 16777216
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 net.netfilter.nf_conntrack_max = 262144
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
@@ -312,10 +310,14 @@ EOF
 modprobe nf_conntrack >/dev/null 2>&1 || true
 sysctl --system >/dev/null 2>&1 || true
 
-# 配置 UDP Port Hopping (针对 Hysteria 2 UDP 端口跳跃抗 QoS)
+# 配置 UDP Port Hopping (针对 Hysteria 2 UDP 端口跳跃抗 QoS，同时兼容 IPv4 与 IPv6)
 if command -v iptables >/dev/null 2>&1; then
     iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
     iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
+fi
+if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
+    ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
 fi
 
 # 自动放行防火墙端口 (443, 8443 UDP, 20000-50000 UDP 等)
@@ -338,8 +340,29 @@ elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet fire
     firewall-cmd --reload >/dev/null 2>&1 || true
 fi
 
-# 7. 配置 systemd 服务自启并启动
-echo -e "${GREEN}[6/7]${PLAIN} 配置 systemd 系统服务..."
+# 7. 配置内存软上限 (GOMEMLIMIT) 与 systemd 服务自启
+echo -e "${GREEN}[6/7]${PLAIN} 配置内存保护上限与 systemd 系统服务..."
+# 读取物理内存 MemTotal，按约 70% 计算 GOMEMLIMIT（范围 256MiB ~ 4096MiB），防止低配 VPS OOM
+MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+if [[ "$MEM_TOTAL_KB" =~ ^[0-9]+$ && "$MEM_TOTAL_KB" -gt 0 ]]; then
+    MEM_LIMIT=$(( (MEM_TOTAL_KB / 1024) * 70 / 100 ))
+    if [[ "$MEM_LIMIT" -lt 256 ]]; then
+        MEM_LIMIT=256
+    elif [[ "$MEM_LIMIT" -gt 4096 ]]; then
+        MEM_LIMIT=4096
+    fi
+else
+    MEM_LIMIT=400
+fi
+if [[ ! -f /etc/mproxy/env ]]; then
+    cat > /etc/mproxy/env << EOF
+GOMEMLIMIT=${MEM_LIMIT}MiB
+EOF
+    chmod 600 /etc/mproxy/env
+elif ! grep -q '^GOMEMLIMIT=' /etc/mproxy/env 2>/dev/null; then
+    printf 'GOMEMLIMIT=%sMiB\n' "$MEM_LIMIT" >> /etc/mproxy/env
+fi
+
 cat > /etc/systemd/system/mproxy.service << 'EOF'
 [Unit]
 Description=mproxy multi-protocol proxy service
@@ -349,7 +372,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+Environment=GOMEMLIMIT=400MiB
+EnvironmentFile=-/etc/mproxy/env
 ExecStartPre=+/bin/sh -c 'command -v iptables >/dev/null 2>&1 && (iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null) || true'
+ExecStartPre=+/bin/sh -c 'command -v ip6tables >/dev/null 2>&1 && (ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null) || true'
 ExecStart=/usr/local/bin/mproxy-core -c /etc/mproxy/config.json
 Restart=always
 RestartSec=3
@@ -362,6 +388,12 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
+# 启动 systemd 服务前校验配置文件合法性
+if ! /usr/local/bin/mproxy-core -t -c /etc/mproxy/config.json; then
+    echo -e "${RED}[错误]${PLAIN} 配置文件 /etc/mproxy/config.json 校验失败，已中止启动服务！"
+    exit 1
+fi
+
 systemctl daemon-reload
 systemctl enable mproxy >/dev/null 2>&1
 systemctl restart mproxy
@@ -370,13 +402,21 @@ systemctl restart mproxy
 echo -e "${GREEN}[7/7]${PLAIN} 验证服务运行状态..."
 sleep 1
 if systemctl is-active --quiet mproxy; then
+    ACTIVE_MEM_LIMIT=$(awk -F= '/^GOMEMLIMIT=/{print $2; exit}' /etc/mproxy/env 2>/dev/null || true)
+    ACTIVE_MEM_LIMIT="${ACTIVE_MEM_LIMIT:-${MEM_LIMIT}MiB}"
     echo -e "\n${GREEN}==================================================================${PLAIN}"
     echo -e "${GREEN}          恭喜！mproxy 现代多协议代理服务已成功部署并启动！${PLAIN}"
     echo -e "${GREEN}==================================================================${PLAIN}"
     echo -e "  快捷管理命令: ${CYAN}mproxy${PLAIN} (在任意终端输入即可打开管理面板)"
     echo -e "  配置文件路径: ${YELLOW}/etc/mproxy/config.json${PLAIN}"
+    echo -e "  内存上限配置: ${YELLOW}/etc/mproxy/env${PLAIN} (当前 GOMEMLIMIT=${ACTIVE_MEM_LIMIT})"
     echo -e "  服务状态查询: ${CYAN}systemctl status mproxy${PLAIN}"
     echo -e "  实时日志查看: ${CYAN}journalctl -u mproxy -f${PLAIN}"
+    echo -e "------------------------------------------------------------------"
+    echo -e "${YELLOW}[云安全组提醒]${PLAIN} 如使用 AWS / Oracle Cloud / 阿里云 / 腾讯云等云服务器，"
+    echo -e "  请务必在云控制台【安全组 / 防火墙】入方向放行以下端口，否则客户端无法连接："
+    echo -e "  - TCP: ${CYAN}443${PLAIN} (VLESS), ${CYAN}8080${PLAIN} (VLESS-WS), ${CYAN}9443${PLAIN} (Trojan), ${CYAN}8388${PLAIN} (Shadowsocks)"
+    echo -e "  - UDP: ${CYAN}8443${PLAIN} (Hysteria2), ${CYAN}20000-50000${PLAIN} (Hysteria2 端口跳跃), ${CYAN}8388${PLAIN} (SS UDP)"
     echo -e "------------------------------------------------------------------\n"
 
     PUBLIC_IP=$(curl -s4 --max-time 3 ip.sb || curl -s4 --max-time 3 ifconfig.me || echo "YOUR_SERVER_IP")

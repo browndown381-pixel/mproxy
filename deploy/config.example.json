@@ -1,6 +1,7 @@
 {
   "log_level": "info",
   "metrics_listen": "127.0.0.1:9090",
+  "sub_token": "CHANGE_ME_SUBSCRIPTION_TOKEN",
   "limits": {
     "max_conns": 20000,
     "max_conns_per_ip": 512,
