@@ -20,8 +20,8 @@ import (
 	"time"
 )
 
-// buildTestDNSReply parses a standard DNS query (A=1 or AAAA=28) and builds a valid DNS response.
-func buildTestDNSReply(query []byte, aIP net.IP, aaaaIP net.IP) (qname string, qtype uint16, resp []byte) {
+// buildTestDNSReplyWithRCode parses a standard DNS query (A=1 or AAAA=28) and builds a valid DNS response with the given RCODE.
+func buildTestDNSReplyWithRCode(query []byte, rcode uint16, aIP net.IP, aaaaIP net.IP) (qname string, qtype uint16, resp []byte) {
 	if len(query) < 12 {
 		return "", 0, nil
 	}
@@ -44,17 +44,19 @@ func buildTestDNSReply(query []byte, aIP net.IP, aaaaIP net.IP) (qname string, q
 
 	resp = make([]byte, 12, endQuestion+32)
 	copy(resp[0:2], query[0:2])
-	binary.BigEndian.PutUint16(resp[2:4], 0x8180) // QR=1, RA=1, RCODE=0
-	binary.BigEndian.PutUint16(resp[4:6], 1)      // QDCOUNT=1
+	binary.BigEndian.PutUint16(resp[2:4], 0x8180|(rcode&0x000F)) // QR=1, RD=1, RA=1, RCODE=rcode
+	binary.BigEndian.PutUint16(resp[4:6], 1)                     // QDCOUNT=1
 
 	var rdata []byte
-	if qtype == 1 && aIP != nil {
-		if ip4 := aIP.To4(); ip4 != nil {
-			rdata = ip4
-		}
-	} else if qtype == 28 && aaaaIP != nil {
-		if ip16 := aaaaIP.To16(); ip16 != nil && aaaaIP.To4() == nil {
-			rdata = ip16
+	if rcode == 0 {
+		if qtype == 1 && aIP != nil {
+			if ip4 := aIP.To4(); ip4 != nil {
+				rdata = ip4
+			}
+		} else if qtype == 28 && aaaaIP != nil {
+			if ip16 := aaaaIP.To16(); ip16 != nil && aaaaIP.To4() == nil {
+				rdata = ip16
+			}
 		}
 	}
 
@@ -75,16 +77,36 @@ func buildTestDNSReply(query []byte, aIP net.IP, aaaaIP net.IP) (qname string, q
 	return qname, qtype, resp
 }
 
+// buildTestDNSReply parses a standard DNS query (A=1 or AAAA=28) and builds a valid NOERROR DNS response.
+func buildTestDNSReply(query []byte, aIP net.IP, aaaaIP net.IP) (qname string, qtype uint16, resp []byte) {
+	return buildTestDNSReplyWithRCode(query, 0, aIP, aaaaIP)
+}
+
 func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
-	// 1. Verify bare IP & IPv6 normalization in normalizeDNSServers.
+	// 1. Verify bare IP & IPv6 normalization in normalizeDNSServers and external FQDN rooting.
 	norm, custom := normalizeDNSServers([]string{" 1.1.1.1 ", "2606:4700:4700::1111", "8.8.8.8:5353", ""})
 	if !custom || len(norm) != 3 || norm[0] != "1.1.1.1:53" || norm[1] != "[2606:4700:4700::1111]:53" || norm[2] != "8.8.8.8:5353" {
 		t.Fatalf("unexpected normalizeDNSServers result: custom=%v norm=%v", custom, norm)
 	}
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"dual.fastnet.test", "dual.fastnet.test."},
+		{"dual.fastnet.test.", "dual.fastnet.test."},
+		{"localhost", "localhost"},
+		{"1.1.1.1", "1.1.1.1"},
+		{"2001:4860:4860::8888", "2001:4860:4860::8888"},
+		{"", ""},
+	} {
+		if got := fqdnForExternalDNS(tc.in); got != tc.want {
+			t.Fatalf("fqdnForExternalDNS(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 
 	// 2. Start a dead DNS server (drops everything) and a dual-stack DNS server:
 	//    - "dual.fastnet.test": A replies in 2ms (93.184.216.34), AAAA stalls for 2.2s!
-	//    - "v6only.fastnet.test": A replies immediately with NODATA (0 records), AAAA replies in 3ms with 2606:2800:220:1::1!
+	//    - "v6only.fastnet.test": A replies immediately with NODATA (0 records), AAAA replies in 2ms with 2606:2800:220:1:248:1893:25c8:1946!
+	//    - Any unrecognized qname (e.g., Linux /etc/resolv.conf search-domain suffixes): replies immediately with NXDOMAIN (RCODE=3)!
 	deadDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +125,7 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 
 	wantV4 := net.IPv4(93, 184, 216, 34)
 	wantV6 := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+	var nxdomainQueries atomic.Int32
 
 	go func() {
 		buf := make([]byte, 1500)
@@ -133,14 +156,28 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 						}
 						return
 					}
-					time.Sleep(2 * time.Millisecond)
+					select {
+					case <-stopDNS:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
 					_, _, reply := buildTestDNSReply(q, wantV4, nil)
 					if reply != nil {
 						_, _ = dualDNS.WriteToUDP(reply, dst)
 					}
 				case "v6only.fastnet.test":
-					time.Sleep(2 * time.Millisecond)
+					select {
+					case <-stopDNS:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
 					_, _, reply := buildTestDNSReply(q, nil, wantV6)
+					if reply != nil {
+						_, _ = dualDNS.WriteToUDP(reply, dst)
+					}
+				default:
+					nxdomainQueries.Add(1)
+					_, _, reply := buildTestDNSReplyWithRCode(q, 3, nil, nil) // RCODE=3 (NXDOMAIN), flags=0x8183
 					if reply != nil {
 						_, _ = dualDNS.WriteToUDP(reply, dst)
 					}
@@ -198,9 +235,12 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 		t.Fatalf("LookupCachedIPs SWR failed: hit=%v ips=%v elapsed=%v", swrHit, swrIPs, time.Since(startSWR))
 	}
 
-	// 2b. IPv6-only domain (empty A record) MUST fall back cleanly to AAAA when hasIPv6 == true!
+	// 2b. IPv6-only domain (empty A record) MUST fall back cleanly to AAAA when hasIPv6 == true,
+	//     without leaking Linux /etc/resolv.conf search-domain suffixes to external resolvers!
+	ctxV6, cancelV6 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelV6()
 	startV6 := time.Now()
-	ipsV6, err := out.ResolveTarget(ctx, "v6only.fastnet.test")
+	ipsV6, err := out.ResolveTarget(ctxV6, "v6only.fastnet.test")
 	elapsedV6 := time.Since(startV6)
 	if err != nil {
 		t.Fatalf("ResolveTarget(v6only.fastnet.test) failed: %v", err)
@@ -210,6 +250,50 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 	}
 	if len(ipsV6) != 1 || !ipsV6[0].Equal(wantV6) {
 		t.Fatalf("unexpected IPv6 fallback result: got %v, want [%v]", ipsV6, wantV6)
+	}
+	if cachedV6, okV6 := out.LookupCachedIPs("v6only.fastnet.test"); !okV6 || len(cachedV6) != 1 || !cachedV6[0].Equal(wantV6) {
+		t.Fatalf("expected v6only.fastnet.test cached under unrooted host key, got hit=%v ips=%v", okV6, cachedV6)
+	}
+	if leaked := nxdomainQueries.Load(); leaked != 0 {
+		t.Fatalf("external DNS resolver sent %d unexpected/search-suffixed queries (want 0 due to trailing-dot FQDN rooting)", leaked)
+	}
+
+	// 2c. Regression check: unrecognized / search-domain suffixed query to dualDNS MUST return NXDOMAIN immediately (never hang).
+	directRes := &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(dualDNS.LocalAddr().String(), nil),
+	}
+	ctxNX, cancelNX := context.WithTimeout(context.Background(), time.Second)
+	defer cancelNX()
+	startNX := time.Now()
+	_, nxErr := directRes.LookupIP(ctxNX, "ip4", "v6only.fastnet.test.bx.internal.cloudapp.net")
+	elapsedNX := time.Since(startNX)
+	var dnsErr *net.DNSError
+	if !errors.As(nxErr, &dnsErr) || !dnsErr.IsNotFound {
+		t.Fatalf("expected immediate NXDOMAIN (IsNotFound) for search-suffixed qname, got err=%v (elapsed=%v)", nxErr, elapsedNX)
+	}
+	if elapsedNX >= 300*time.Millisecond {
+		t.Fatalf("search-suffixed qname NXDOMAIN reply took too long (%v >= 300ms)", elapsedNX)
+	}
+	if gotNX := nxdomainQueries.Load(); gotNX == 0 {
+		t.Fatal("expected dualDNS default branch to serve at least 1 NXDOMAIN reply")
+	}
+
+	// Verify buildTestDNSReplyWithRCode emits exact NXDOMAIN flags (0x8183) and ANCOUNT=0.
+	sampleQuery := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x06, 'v', '6', 'o', 'n', 'l', 'y', 0x04, 't', 'e', 's', 't', 0x00,
+		0x00, 0x01, 0x00, 0x01,
+	}
+	qn, qt, nxWire := buildTestDNSReplyWithRCode(sampleQuery, 3, wantV4, wantV6)
+	if qn != "v6only.test" || qt != 1 || len(nxWire) < 12 {
+		t.Fatalf("unexpected NXDOMAIN wire helper result: qname=%q qtype=%d len=%d", qn, qt, len(nxWire))
+	}
+	if flags := binary.BigEndian.Uint16(nxWire[2:4]); flags != 0x8183 {
+		t.Fatalf("expected NXDOMAIN flags 0x8183, got 0x%04x", flags)
+	}
+	if ancount := binary.BigEndian.Uint16(nxWire[6:8]); ancount != 0 {
+		t.Fatalf("expected NXDOMAIN ANCOUNT=0, got %d", ancount)
 	}
 }
 

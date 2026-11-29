@@ -535,12 +535,25 @@ func isDefinitiveDNSMiss(err error) bool {
 	return false
 }
 
+// fqdnForExternalDNS 为外部公共/自定义 DNS 解析器将多级域名规范化为带尾部点号的根域名 (FQDN)，
+// 避免 Linux /etc/resolv.conf 的 search 搜索域或高 ndots 在查询外部 DNS 时引发多余往返及内网后缀泄漏。
+func fqdnForExternalDNS(host string) string {
+	if host == "" || strings.HasSuffix(host, ".") || !strings.Contains(host, ".") || len(host) > 253 {
+		return host
+	}
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	return host + "."
+}
+
 func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) ([]net.IP, error) {
 	servers := o.dnsServers
 	if len(servers) == 0 {
 		servers = []string{"1.1.1.1:53", "8.8.8.8:53"}
 	}
 	total := 1 + len(servers)
+	extHost := fqdnForExternalDNS(host)
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
@@ -575,7 +588,7 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 			}
 		}
 		go func(res *net.Resolver) {
-			ips, err := res.LookupIP(raceCtx, netProto, host)
+			ips, err := res.LookupIP(raceCtx, netProto, extHost)
 			if err != nil {
 				ch <- raceResult{err: err}
 				return
