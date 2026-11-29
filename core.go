@@ -101,6 +101,9 @@ type Guard struct {
 }
 
 func NewGuard(l Limits) *Guard {
+	if l.MaxConns < 0 {
+		l.MaxConns = 0
+	}
 	g := &Guard{
 		lim:     l,
 		sem:     make(chan struct{}, l.MaxConns),
@@ -302,6 +305,7 @@ type Outbound struct {
 	blockPrivate        bool
 	bind                string
 	bindIP              net.IP
+	hasIPv4             bool
 	hasIPv6             bool
 	dnsServers          []string
 	dnsResolvers        []*net.Resolver
@@ -383,6 +387,7 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 	o := &Outbound{
 		blockPrivate:        c.BlockPrivate,
 		bind:                c.Bind,
+		hasIPv4:             true,
 		dnsServers:          dnsServers,
 		sysResolver:         net.DefaultResolver,
 		customDNSConfigured: customDNS,
@@ -402,8 +407,10 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 		if err != nil {
 			return nil, fmt.Errorf("outbound.bind: %w", err)
 		}
+		ip = ip.Unmap()
 		o.bindIP = ip.AsSlice()
 		o.d.LocalAddr = &net.TCPAddr{IP: o.bindIP}
+		o.hasIPv4 = ip.Is4()
 		o.hasIPv6 = ip.Is6()
 	} else if probe6, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 53}); err == nil {
 		// 零流量内核路由表探测：仅当本机真正具备公网全局 IPv6 路由时才启用 AAAA 解析，彻底消灭 AWS EC2 单栈主机 7s IPv6 黑洞卡顿
@@ -437,10 +444,8 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 			if err != nil {
 				return err
 			}
-			ip = ip.Unmap()
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-				ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
-				return errors.New("destination blocked by ssrf policy")
+			if isNonPublicAddr(ip) {
+				return errSSRFBlocked
 			}
 			return nil
 		}
@@ -448,12 +453,63 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 	return o, nil
 }
 
+var errSSRFBlocked = errors.New("destination blocked by ssrf policy")
+
+var nonPublicPrefixes = func() []netip.Prefix {
+	cidrs := []string{
+		"0.0.0.0/8",       // RFC 1122 "this" network
+		"100.64.0.0/10",   // RFC 6598 CGNAT / Alibaba IMDS (100.100.100.200) / Tailscale
+		"192.0.0.0/24",    // RFC 6890 IETF protocol assignments
+		"192.0.2.0/24",    // RFC 5737 TEST-NET-1
+		"198.18.0.0/15",   // RFC 2544 benchmarking / Fake-IP
+		"198.51.100.0/24", // RFC 5737 TEST-NET-2
+		"203.0.113.0/24",  // RFC 5737 TEST-NET-3
+		"240.0.0.0/4",     // RFC 1112 reserved / broadcast
+		"64:ff9b::/96",    // RFC 6052 well-known NAT64
+		"64:ff9b:1::/48",  // RFC 8215 local-use NAT64
+		"2001::/32",       // RFC 4380 Teredo tunneling
+		"2002::/16",       // RFC 3056 6to4 transition
+		"::/96",           // RFC 4291 deprecated IPv4-compatible IPv6
+	}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, s := range cidrs {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
+func isNonPublicAddr(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return true
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() ||
+		ip.IsPrivate() ||
+		ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() ||
+		ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, p := range nonPublicPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBlockedIP(ip net.IP) bool {
+	if len(ip) == 0 {
+		return true
+	}
+	if nip, ok := netip.AddrFromSlice(ip); ok {
+		return isNonPublicAddr(nip)
+	}
 	if nip, err := netip.ParseAddr(ip.String()); err == nil {
-		nip = nip.Unmap()
-		return nip.IsLoopback() || nip.IsPrivate() || nip.IsLinkLocalUnicast() ||
-			nip.IsLinkLocalMulticast() || nip.IsMulticast() || nip.IsUnspecified() ||
-			nip.IsInterfaceLocalMulticast()
+		return isNonPublicAddr(nip)
 	}
 	return true
 }
@@ -465,7 +521,9 @@ func (o *Outbound) filterRoutableIPs(ips []net.IP) []net.IP {
 			continue
 		}
 		if ip4 := ip.To4(); ip4 != nil {
-			v4 = append(v4, ip4)
+			if o.hasIPv4 {
+				v4 = append(v4, ip4)
+			}
 		} else if o.hasIPv6 {
 			v6 = append(v6, ip)
 		}
@@ -581,8 +639,10 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 	defer raceCancel()
 
 	type raceResult struct {
-		ips []net.IP
-		err error
+		ips        []net.IP
+		err        error
+		fromSys    bool
+		allBlocked bool
 	}
 	ch := make(chan raceResult, total)
 
@@ -593,10 +653,21 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 	go func() {
 		ips, err := defResolver.LookupIP(raceCtx, netProto, host)
 		if err != nil {
-			ch <- raceResult{err: err}
+			ch <- raceResult{err: err, fromSys: true}
 			return
 		}
-		ch <- raceResult{ips: o.filterRoutableIPs(ips)}
+		valid := o.filterRoutableIPs(ips)
+		allBlocked := false
+		if len(valid) == 0 && len(ips) > 0 && o.blockPrivate {
+			blockedCnt := 0
+			for _, ip := range ips {
+				if isBlockedIP(ip) {
+					blockedCnt++
+				}
+			}
+			allBlocked = blockedCnt == len(ips)
+		}
+		ch <- raceResult{ips: valid, fromSys: true, allBlocked: allBlocked}
 	}()
 
 	extLaunched := false
@@ -656,6 +727,10 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 				raceCancel()
 				return res.ips, nil
 			}
+			if res.fromSys && res.allBlocked && !o.customDNSConfigured {
+				raceCancel()
+				return nil, errSSRFBlocked
+			}
 			if res.err != nil {
 				lastErr = res.err
 			}
@@ -712,7 +787,9 @@ func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP,
 		if lookupFn == nil {
 			lookupFn = sysRes.LookupIP
 		}
-		valid, err = o.lookupSingleProto(ctx, lookupFn, "ip4", host)
+		if o.hasIPv4 {
+			valid, err = o.lookupSingleProto(ctx, lookupFn, "ip4", host)
+		}
 		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil {
 			if v6, err6 := o.lookupSingleProto(ctx, lookupFn, "ip6", host); len(v6) > 0 {
 				valid = v6
@@ -723,8 +800,10 @@ func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP,
 		}
 	} else {
 		// 生产态极速多源并发解析：并发竞速查询 IPv4 A 记录，任意上游返回即刻取消其余请求并秒级返回，彻底无视慢速/黑洞 AAAA
-		valid, err = o.raceLookupProto(ctx, "ip4", host)
-		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil {
+		if o.hasIPv4 {
+			valid, err = o.raceLookupProto(ctx, "ip4", host)
+		}
+		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil && !errors.Is(err, errSSRFBlocked) {
 			if v6, err6 := o.raceLookupProto(ctx, "ip6", host); len(v6) > 0 {
 				valid = v6
 				err = nil
@@ -875,7 +954,10 @@ func (o *Outbound) LookupCachedIPs(host string) ([]net.IP, bool) {
 			go func(h string) {
 				rctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
 				defer cancel()
-				_, _ = o.lookupAndCache(rctx, h)
+				ips, err := o.lookupAndCache(rctx, h)
+				if err != nil || len(ips) == 0 {
+					o.clearDNSRefreshing(h)
+				}
 			}(host)
 		}
 		return e.ips, true
@@ -886,7 +968,7 @@ func (o *Outbound) LookupCachedIPs(host string) ([]net.IP, bool) {
 func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if o.blockPrivate && isBlockedIP(ip) {
-			return nil, errors.New("destination blocked by ssrf policy")
+			return nil, errSSRFBlocked
 		}
 		if ip4 := ip.To4(); ip4 != nil {
 			return []net.IP{ip4}, nil

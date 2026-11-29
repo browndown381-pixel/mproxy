@@ -1,16 +1,29 @@
 package bbr
 
+const (
+	defaultRingShrinkSize = 256
+	maxRetainedRingCap    = 2048
+)
+
 // A RingBuffer is a ring buffer.
 // It acts as a heap that doesn't cause any allocations.
 type RingBuffer[T any] struct {
 	ring             []T
 	headPos, tailPos int
 	full             bool
+	initSize         int
 }
 
 // Init preallocs a buffer with a certain size.
 func (r *RingBuffer[T]) Init(size int) {
+	r.initSize = size
 	r.ring = make([]T, size)
+	r.headPos, r.tailPos, r.full = 0, 0, false
+}
+
+// Cap returns the capacity of the underlying ring slice.
+func (r *RingBuffer[T]) Cap() int {
+	return cap(r.ring)
 }
 
 // Len returns the number of elements in the ring buffer.
@@ -58,6 +71,9 @@ func (r *RingBuffer[T]) PopFront() T {
 	r.headPos++
 	if r.headPos == len(r.ring) {
 		r.headPos = 0
+	}
+	if r.Empty() {
+		r.maybeShrink()
 	}
 	return t
 }
@@ -110,9 +126,29 @@ func (r *RingBuffer[T]) grow() {
 
 // Clear removes all elements.
 func (r *RingBuffer[T]) Clear() {
+	if cap(r.ring) > maxRetainedRingCap {
+		r.headPos, r.tailPos, r.full = 0, 0, false
+		r.maybeShrink()
+		return
+	}
 	var zeroValue T
 	for i := range r.ring {
 		r.ring[i] = zeroValue
 	}
+	r.headPos, r.tailPos, r.full = 0, 0, false
+}
+
+// maybeShrink shrinks the backing slice back to initial size when the ring
+// becomes empty after growing past maxRetainedRingCap so idle high-BDP
+// connections do not pin multi-megabyte packet history buffers forever.
+func (r *RingBuffer[T]) maybeShrink() {
+	if !r.Empty() || cap(r.ring) <= maxRetainedRingCap {
+		return
+	}
+	size := r.initSize
+	if size <= 0 || size > maxRetainedRingCap {
+		size = defaultRingShrinkSize
+	}
+	r.ring = make([]T, size)
 	r.headPos, r.tailPos, r.full = 0, 0, false
 }

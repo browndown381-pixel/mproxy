@@ -21,12 +21,12 @@ const (
 	udpSocketBufferBytes           = 256 * 1024
 	udpDNSConcurrency              = 128
 	maxUDPPendingPerKey            = 32
-	udpSlowDNSTimeout              = 3 * time.Second
+	udpSlowDNSTimeout              = dnsLookupTimeout
 	udpReaperInterval              = 3 * time.Second
 	udpDNSMaxTTL                   = 5 * time.Second
 	udpDNSMinTTL                   = 2 * time.Second
 	udpMaxReadPoll                 = 15 * time.Second
-	removedTombstoneCap            = 64
+	removedTombstoneCap            = 256
 	maxConsecutiveUDPHandlerErrors = 16
 )
 
@@ -354,17 +354,13 @@ func (m *UDPManager) enqueuePendingDNS(clientKey, targetHost string, targetPort 
 func (m *UDPManager) runPendingDNSWorker(qKey string, q *udpPendingQueue) {
 	defer func() { <-m.dnsSem }()
 
-	cleanupQueue := func() {
+	if m.closed.Load() {
 		m.pendingMu.Lock()
 		if m.pendingDNS[qKey] == q {
 			delete(m.pendingDNS, qKey)
 			m.pendingCount.Add(-1)
 		}
 		m.pendingMu.Unlock()
-	}
-
-	if m.closed.Load() {
-		cleanupQueue()
 		return
 	}
 
@@ -372,8 +368,24 @@ func (m *UDPManager) runPendingDNSWorker(qKey string, q *udpPendingQueue) {
 	resolvedIPs, rerr := m.outbound.ResolveTarget(rctx, q.targetHost)
 	rcancel()
 	if rerr != nil || m.closed.Load() {
-		cleanupQueue()
-		return
+		// Re-check DNS cache under pendingMu before deleting q so fast-path packets
+		// that saw a concurrent cache hit and appended to q.pkts are flushed instead of dropped.
+		m.pendingMu.Lock()
+		if !m.closed.Load() && m.pendingDNS[qKey] == q && len(q.pkts) > 0 && m.outbound != nil {
+			if ips, ok := m.outbound.LookupCachedIPs(q.targetHost); ok && len(ips) > 0 {
+				resolvedIPs = ips
+				rerr = nil
+			}
+		}
+		if rerr != nil || m.closed.Load() {
+			if m.pendingDNS[qKey] == q {
+				delete(m.pendingDNS, qKey)
+				m.pendingCount.Add(-1)
+			}
+			m.pendingMu.Unlock()
+			return
+		}
+		m.pendingMu.Unlock()
 	}
 
 	for {
@@ -403,12 +415,30 @@ func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int
 	if len(ips) == 0 {
 		return errors.New("empty resolved ip list")
 	}
-	dstIP := ips[0]
-	for _, candidate := range ips {
-		if ip4 := candidate.To4(); ip4 != nil {
-			dstIP = ip4
-			break
+	allowV4 := m.outbound == nil || m.outbound.hasIPv4
+	allowV6 := m.outbound == nil || m.outbound.hasIPv6
+	var dstIP net.IP
+	if allowV4 {
+		for _, candidate := range ips {
+			if ip4 := candidate.To4(); ip4 != nil {
+				dstIP = ip4
+				break
+			}
 		}
+	}
+	if dstIP == nil && allowV6 {
+		for _, candidate := range ips {
+			if candidate.To4() == nil && candidate.To16() != nil {
+				dstIP = candidate
+				break
+			}
+		}
+	}
+	if dstIP == nil {
+		if m.outbound != nil && m.outbound.bindIP != nil {
+			return errors.New("no resolved destination ip matching outbound.bind address family")
+		}
+		dstIP = ips[0]
 	}
 	dstAddr := &net.UDPAddr{IP: dstIP, Port: targetPort}
 
@@ -452,13 +482,24 @@ func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int
 			}
 
 			var laddr *net.UDPAddr
-			if m.outbound.bind != "" {
+			if m.outbound != nil && m.outbound.bindIP != nil {
+				laddr = &net.UDPAddr{IP: m.outbound.bindIP}
+			} else if m.outbound != nil && m.outbound.bind != "" {
 				if ip := net.ParseIP(m.outbound.bind); ip != nil {
 					laddr = &net.UDPAddr{IP: ip}
 				}
 			}
 			udpNet := "udp4"
-			if dstIP.To4() == nil || m.outbound.hasIPv6 {
+			if laddr != nil {
+				if laddr.IP.To4() == nil {
+					udpNet = "udp6"
+				}
+			} else if dstIP.To4() == nil {
+				udpNet = "udp6"
+				if m.outbound == nil || m.outbound.hasIPv4 {
+					udpNet = "udp"
+				}
+			} else if m.outbound != nil && m.outbound.hasIPv6 {
 				udpNet = "udp"
 			}
 			outConn, err := net.ListenUDP(udpNet, laddr)

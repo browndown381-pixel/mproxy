@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"mproxy/internal/hy2cc/bbr"
+	"mproxy/internal/hy2cc/brutal"
+	"mproxy/internal/hy2cc/common"
 
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/quicvarint"
@@ -65,9 +68,9 @@ func TestBBRSetMaxDatagramSizeShrinkAndEmptyCongestionEvent(t *testing.T) {
 	sender.SetMaxDatagramSize(1350)
 	sender.SetMaxDatagramSize(1200)
 
-	// 3. Normal packet send + empty, ack-only, and loss-only congestion events must all succeed without panic.
-	sender.OnPacketSent(now, 0, 1, 1200, true)
-	sender.OnPacketSent(now.Add(time.Millisecond), 1200, 2, 1200, true)
+	// 3. Normal packet send (post-send bytesInFlight matching apernet/quic-go) + empty, ack-only, and loss-only congestion events.
+	sender.OnPacketSent(now, 1200, 1, 1200, true)
+	sender.OnPacketSent(now.Add(time.Millisecond), 2400, 2, 1200, true)
 	sender.OnCongestionEventEx(2400, now.Add(20*time.Millisecond), nil, nil)
 	sender.OnCongestionEventEx(2400, now.Add(21*time.Millisecond), []congestion.AckedPacketInfo{
 		{PacketNumber: 1, BytesAcked: 1200},
@@ -434,8 +437,8 @@ func TestBBRBandwidthForPacerPhases(t *testing.T) {
 	sendOne := func() {
 		pn := nextPN
 		nextPN++
-		sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 		inFlight += pktSize
+		sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 		queue = append(queue, sentPkt{pn: pn, ackTime: fc.now.Add(rtt)})
 	}
 
@@ -955,9 +958,9 @@ func TestBBRPortHoppingOutOfOrderAckPreservesBandwidthAndBytesAcked(t *testing.T
 	rtt := 40 * time.Millisecond
 	sender.SetRTTStatsProvider(mockRTTStats{minRTT: rtt, smoothedRTT: rtt})
 
-	// 1. Verify OnPacketSent tracks post-send bytesInFlight (bytesInFlight + bytes for retransmittable packets)
+	// 1. Verify OnPacketSent follows apernet/quic-go's post-send bytesInFlight convention (NO double-counting `+ bytes`)
 	// and OnCongestionEventEx clamps negative underflow to 0 so PROBE_RTT can never get stuck.
-	sender.OnPacketSent(fc.now, 0, 1, pktSize, true)
+	sender.OnPacketSent(fc.now, pktSize, 1, pktSize, true)
 	if got := sender.BytesInFlight(); got != pktSize {
 		t.Fatalf("expected BytesInFlight=%d after first retransmittable packet, got %d", pktSize, got)
 	}
@@ -990,8 +993,8 @@ func TestBBRPortHoppingOutOfOrderAckPreservesBandwidthAndBytesAcked(t *testing.T
 		for i := 0; i < flight; i++ {
 			pn := nextPN
 			nextPN++
-			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 			inFlight += pktSize
+			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 			sentCount++
 			batchPNs = append(batchPNs, pn)
 			fc.now = fc.now.Add(spacing)
@@ -1029,8 +1032,8 @@ func TestBBRPortHoppingOutOfOrderAckPreservesBandwidthAndBytesAcked(t *testing.T
 			pn := nextPN
 			nextPN++
 			pns[i] = pn
-			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 			inFlight += pktSize
+			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
 			sentCount++
 			fc.now = fc.now.Add(spacing)
 		}
@@ -1074,5 +1077,245 @@ func TestBBRPortHoppingOutOfOrderAckPreservesBandwidthAndBytesAcked(t *testing.T
 	}
 	if cwnd := sender.GetCongestionWindow(); cwnd < 32*pktSize {
 		t.Fatalf("expected healthy BBR congestion window >= %d after Port Hopping rounds, got %d", 32*pktSize, cwnd)
+	}
+}
+
+func TestBBRPostSendBytesInFlightFirstRTTAndIdleResume(t *testing.T) {
+	fc := &fakeBBRClock{now: time.Unix(1_700_000_000, 0)}
+	const pktSize = congestion.ByteCount(1280)
+	const rtt = 50 * time.Millisecond
+	sender := bbr.NewBbrSender(fc, pktSize)
+	sender.SetRTTStatsProvider(mockRTTStats{minRTT: rtt, smoothedRTT: rtt})
+
+	// 1. Packet #0 sent with apernet/quic-go post-send bytesInFlight (= pktSize, NOT 0):
+	//    - BytesInFlight() must equal pktSize (no double-counting).
+	//    - bandwidthSampler must recognize priorInFlight == 0 and produce a valid first-RTT bandwidth & RTT sample!
+	sender.OnPacketSent(fc.now, pktSize, 0, pktSize, true)
+	if got := sender.BytesInFlight(); got != pktSize {
+		t.Fatalf("packet #0 BytesInFlight=%d, want %d (must not double-count)", got, pktSize)
+	}
+
+	fc.now = fc.now.Add(rtt)
+	sender.OnCongestionEventEx(pktSize, fc.now, []congestion.AckedPacketInfo{
+		{PacketNumber: 0, BytesAcked: pktSize},
+	}, nil)
+	if got := sender.BytesInFlight(); got != 0 {
+		t.Fatalf("expected BytesInFlight=0 after packet #0 ACK, got %d", got)
+	}
+	if bw := sender.BandwidthEstimate(); bw == 0 {
+		t.Fatal("packet #0 produced 0 BandwidthEstimate (first-RTT sampling broken under post-send bytesInFlight convention)")
+	}
+
+	// 2. Idle > 10s (minRttExpiry), then resume with a retransmittable data packet (post-send bytesInFlight == pktSize):
+	//    - priorInFlight == 0 MUST set exitingQuiescence = true so the first post-idle ACK does NOT collapse into PROBE_RTT!
+	fc.now = fc.now.Add(15 * time.Second)
+	sender.OnPacketSent(fc.now, pktSize, 1, pktSize, true)
+	if got := sender.BytesInFlight(); got != pktSize {
+		t.Fatalf("post-idle BytesInFlight=%d, want %d", got, pktSize)
+	}
+	fc.now = fc.now.Add(rtt)
+	sender.OnCongestionEventEx(pktSize, fc.now, []congestion.AckedPacketInfo{
+		{PacketNumber: 1, BytesAcked: pktSize},
+	}, nil)
+	if sender.ModeName() == "PROBE_RTT" {
+		t.Fatalf("idle-resume after 15s collapsed into PROBE_RTT (exitingQuiescence was not set for post-send bytesInFlight)")
+	}
+	if cwnd := sender.GetCongestionWindow(); cwnd <= 4*pktSize {
+		t.Fatalf("idle-resume cwnd collapsed to %d (<= 4*pktSize=%d)", cwnd, 4*pktSize)
+	}
+}
+
+func TestBBRAndPacerInt64OverflowSaturation(t *testing.T) {
+	// 1. bytesFromBandwidthAndTimeDelta: 1 Gbps * 15s (QUIC KeepAlivePeriod) = 1.875 GB (previously wrapped to -430.8 MB!)
+	const bw1Gbps = bbr.Bandwidth(1_000_000_000)
+	const bw10Gbps = bbr.Bandwidth(10_000_000_000)
+	if got := bbr.BytesFromBandwidthAndTimeDelta(bw1Gbps, 15*time.Second); got != 1_875_000_000 {
+		t.Fatalf("1 Gbps * 15s = %d bytes, want 1875000000", got)
+	}
+	if got := bbr.BytesFromBandwidthAndTimeDelta(bw10Gbps, 15*time.Second); got != 18_750_000_000 {
+		t.Fatalf("10 Gbps * 15s = %d bytes, want 18750000000", got)
+	}
+	if got := bbr.BytesFromBandwidthAndTimeDelta(bw1Gbps, 0); got != 0 {
+		t.Fatalf("1 Gbps * 0 = %d, want 0", got)
+	}
+	if got := bbr.BytesFromBandwidthAndTimeDelta(bw1Gbps, -time.Second); got != 0 {
+		t.Fatalf("1 Gbps * -1s = %d, want 0", got)
+	}
+	if got := bbr.BytesFromBandwidthAndTimeDelta(bbr.Bandwidth(math.MaxUint64), 15*time.Second); got != congestion.ByteCount(math.MaxInt64) {
+		t.Fatalf("MaxUint64 * 15s = %d, want MaxInt64 saturation", got)
+	}
+
+	// 2. MaxAckHeightTracker at 1 Gbps after 15s KeepAlive gap MUST reset epoch (extraAcked=0), NEVER poison with +430.8 MB!
+	tracker := bbr.NewMaxAckHeightTracker(10)
+	t0 := time.Unix(1_700_000_000, 0)
+	_ = tracker.Update(bw1Gbps, false, 1, 10, 1, t0, 5000)
+	if extra := tracker.Update(bw1Gbps, false, 2, 20, 2, t0.Add(15*time.Second), 1250); extra != 0 {
+		t.Fatalf("1 Gbps * 15s MaxAckHeightTracker returned extraAcked=%d (want 0, overflow poisoned tracker)", extra)
+	}
+	if got := tracker.Get(); got != 0 {
+		t.Fatalf("expected MaxAckHeightTracker.Get() == 0 after 15s idle reset, got %d", got)
+	}
+	// Extreme saturation (MaxUint64 bps) must also reset cleanly without float64->int64 wrap.
+	if extra := tracker.Update(bbr.Bandwidth(math.MaxUint64), false, 3, 30, 3, t0.Add(30*time.Second), 1250); extra != 0 {
+		t.Fatalf("MaxUint64 * 15s MaxAckHeightTracker returned extraAcked=%d, want 0", extra)
+	}
+
+	// 3. bdpFromRttAndBandwidth: 10 Gbps * 1s = 1.25 GB (previously wrapped negative, collapsing cwnd to 5 KB!)
+	if got := bbr.BDPFromRttAndBandwidth(time.Second, bw10Gbps); got != 1_250_000_000 {
+		t.Fatalf("BDP(1s, 10 Gbps) = %d, want 1250000000", got)
+	}
+	if got := bbr.BDPFromRttAndBandwidth(2*time.Second, 5_000_000_000); got != 1_250_000_000 {
+		t.Fatalf("BDP(2s, 5 Gbps) = %d, want 1250000000", got)
+	}
+	if got := bbr.BDPFromRttAndBandwidth(10*time.Second, bbr.Bandwidth(math.MaxUint64)); got != congestion.ByteCount(math.MaxInt64) {
+		t.Fatalf("BDP(10s, MaxUint64) = %d, want MaxInt64 saturation", got)
+	}
+	if got := bbr.BDPFromRttAndBandwidth(-time.Millisecond, bw1Gbps); got != 0 {
+		t.Fatalf("BDP(-1ms, 1 Gbps) = %d, want 0", got)
+	}
+
+	// 4. Pacer.Budget positive two's-complement wraparound at 10 Gbps (1.25e9 B/s) * 14,757,395,259 ns (> 2^64)
+	//    + clock rollback now.Before(lastSentTime) + bw==0 TimeUntilSend guard!
+	pacer10G := common.NewPacer(func() congestion.ByteCount { return 1_250_000_000 })
+	pacer10G.SentPacket(t0, pacer10G.Budget(t0)) // drain budget to 0
+	wrapTime := t0.Add(14_757_395_259 * time.Nanosecond)
+	if got := pacer10G.Budget(wrapTime); got < 10*congestion.InitialPacketSizeIPv4 {
+		t.Fatalf("Pacer.Budget wrapped around at 10Gbps * 14.757s: got %d, want full maxBurst", got)
+	}
+	// Clock rollback must not subtract from budgetAtLastSent.
+	pacerRollback := common.NewPacer(func() congestion.ByteCount { return 1_000_000 })
+	pacerRollback.SentPacket(t0, 1000)
+	bAtT0 := pacerRollback.Budget(t0)
+	if bPast := pacerRollback.Budget(t0.Add(-5 * time.Second)); bPast != bAtT0 {
+		t.Fatalf("Pacer.Budget with now < lastSentTime returned %d, want %d", bPast, bAtT0)
+	}
+	// Zero-bandwidth TimeUntilSend must never divide by zero.
+	pacerZero := common.NewPacer(func() congestion.ByteCount { return 0 })
+	pacerZero.SentPacket(t0, pacerZero.Budget(t0))
+	if next := pacerZero.TimeUntilSend(); !next.Equal(t0.Add(congestion.MinPacingDelay)) {
+		t.Fatalf("zero-bw Pacer.TimeUntilSend() = %v, want %v", next, t0.Add(congestion.MinPacingDelay))
+	}
+}
+
+func TestBBRRingBufferShrinksWhenEmptied(t *testing.T) {
+	var rb bbr.RingBuffer[int]
+	rb.Init(256)
+	if rb.Cap() != 256 {
+		t.Fatalf("initial RingBuffer cap = %d, want 256", rb.Cap())
+	}
+
+	const n = 4096
+	for i := 0; i < n; i++ {
+		rb.PushBack(i)
+	}
+	if rb.Len() != n || rb.Cap() < n {
+		t.Fatalf("after %d PushBacks: len=%d cap=%d", n, rb.Len(), rb.Cap())
+	}
+	for i := 0; i < n; i++ {
+		if got := rb.PopFront(); got != i {
+			t.Fatalf("PopFront #%d = %d, want %d", i, got, i)
+		}
+	}
+	if !rb.Empty() {
+		t.Fatal("expected RingBuffer to be empty after popping all items")
+	}
+	if rb.Cap() != 256 {
+		t.Fatalf("RingBuffer failed to shrink when emptied: cap=%d, want 256", rb.Cap())
+	}
+
+	// Grow past 2048 again, then Clear() must also shrink back to 256 and remain reusable.
+	for i := 0; i < 3000; i++ {
+		rb.PushBack(i)
+	}
+	if rb.Cap() <= 2048 {
+		t.Fatalf("expected RingBuffer cap > 2048 before Clear(), got %d", rb.Cap())
+	}
+	rb.Clear()
+	if !rb.Empty() || rb.Cap() != 256 {
+		t.Fatalf("after Clear(): empty=%v cap=%d, want true / 256", rb.Empty(), rb.Cap())
+	}
+	rb.PushBack(42)
+	if got := rb.PopFront(); got != 42 || !rb.Empty() {
+		t.Fatalf("RingBuffer unusable after shrink: got %d, empty=%v", got, rb.Empty())
+	}
+}
+
+func TestBrutalSenderBoundsAndNilRTTStats(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	// 1. NewBrutalSender(0) and NewBrutalSender(1): nil rttStats must not panic (defaults to 100ms),
+	//    rate floor 65536 B/s prevents div-by-zero and 21-minute pacer stalls.
+	for _, bps := range []uint64{0, 1, 1024} {
+		bs := brutal.NewBrutalSender(bps)
+		cwnd := bs.GetCongestionWindow()
+		if cwnd < congestion.InitialPacketSizeIPv4 {
+			t.Fatalf("NewBrutalSender(%d) nil-rtt cwnd=%d < maxDatagramSize", bps, cwnd)
+		}
+		// Drain initial burst, then verify TimeUntilSend is bounded (~19ms per 1252B at 64 KiB/s, never div-by-zero or 21m).
+		for i := 0; i < 20 && bs.HasPacingBudget(now); i++ {
+			bs.OnPacketSent(now, congestion.ByteCount(i+1)*congestion.InitialPacketSizeIPv4, congestion.PacketNumber(i), congestion.InitialPacketSizeIPv4, true)
+		}
+		delay := bs.TimeUntilSend(congestion.InitialPacketSizeIPv4).Sub(now)
+		if delay <= 0 || delay > 100*time.Millisecond {
+			t.Fatalf("NewBrutalSender(%d) TimeUntilSend delay=%v outside (0, 100ms] (64 KiB/s floor broken)", bps, delay)
+		}
+		// OnCongestionEventEx with nil rttStats must not panic.
+		acked := make([]congestion.AckedPacketInfo, 60)
+		bs.OnCongestionEventEx(0, now, acked, nil)
+	}
+
+	// 2. High bps + large RTT must cap GetCongestionWindow() at MaxCongestionWindowPackets * maxDatagramSize.
+	bsHigh := brutal.NewBrutalSender(10_000_000_000) // 10 GB/s
+	bsHigh.SetRTTStatsProvider(mockRTTStats{minRTT: time.Second, smoothedRTT: time.Second})
+	maxCwnd := congestion.ByteCount(congestion.MaxCongestionWindowPackets) * congestion.InitialPacketSizeIPv4
+	if got := bsHigh.GetCongestionWindow(); got != maxCwnd {
+		t.Fatalf("BrutalSender uncapped cwnd=%d, want cap %d", got, maxCwnd)
+	}
+}
+
+func TestUDPManagerSlowDNSTimeoutAlignedAndCleanupFlushesCached(t *testing.T) {
+	if udpSlowDNSTimeout != dnsLookupTimeout {
+		t.Fatalf("udpSlowDNSTimeout=%v != dnsLookupTimeout=%v", udpSlowDNSTimeout, dnsLookupTimeout)
+	}
+
+	_, echoAddr := startEchoUDP(t)
+	_, echoPortStr, err := net.SplitHostPort(echoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoPort, _ := strconv.Atoi(echoPortStr)
+
+	out := newOut(t)
+	const host = "race-cleanup-flush.udp.test"
+	out.lookupIP = func(ctx context.Context, network, h string) ([]net.IP, error) {
+		// Simulate lookupAndCache populating dnsCache right as ResolveTarget returns an error/timeout.
+		time.Sleep(25 * time.Millisecond)
+		out.dnsMu.Lock()
+		out.dnsCache[h] = dnsEntry{
+			ips:       []net.IP{net.IPv4(127, 0, 0, 1)},
+			expiresAt: time.Now().Add(dnsCacheTTL),
+		}
+		out.dnsMu.Unlock()
+		return nil, context.DeadlineExceeded
+	}
+
+	udpMgr := NewUDPManager(out, 10*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	echoCh := make(chan string, 1)
+	if err := udpMgr.SendPacket("hy2:flush:1", host, echoPort, []byte("must-not-drop"), func(_ string, _ int, resp []byte) error {
+		echoCh <- string(resp)
+		return nil
+	}); err != nil {
+		t.Fatalf("SendPacket failed: %v", err)
+	}
+
+	select {
+	case got := <-echoCh:
+		if got != "must-not-drop" {
+			t.Fatalf("unexpected echoed payload: got %q, want %q", got, "must-not-drop")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued UDP packet was dropped instead of flushed when dnsCache populated before cleanupQueue")
 	}
 }

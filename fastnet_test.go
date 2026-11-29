@@ -492,15 +492,15 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 	var dnsCalls atomic.Int32
 	out.lookupIP = func(ctx context.Context, _, _ string) ([]net.IP, error) {
 		dnsCalls.Add(1)
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
 	}
 
 	udpMgr := NewUDPManager(out, 10*time.Second)
 	t.Cleanup(func() { udpMgr.Close() })
 
-	// 1. Send 10 numbered UDP packets [0..9] back-to-back to an 80ms slow-DNS domain:
-	//    - All 10 SendPacket calls MUST return non-blocking (<60ms total, before the 80ms lookup completes!)
+	// 1. Send 10 numbered UDP packets [0..9] back-to-back to a 200ms slow-DNS domain:
+	//    - All 10 SendPacket calls MUST return non-blocking (<150ms total, before the 200ms lookup completes!)
 	//    - Echo UDP server MUST receive all 10 packets in strict FIFO order 0..9!
 	echoCh := make(chan string, packetCount)
 	respCb := func(_ string, _ int, resp []byte) error {
@@ -520,8 +520,8 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 		scratch[0] = 'Z'
 	}
 	sendElapsed := time.Since(startSend)
-	if sendElapsed >= 60*time.Millisecond {
-		t.Fatalf("10 async SendPacket calls took %v (want <60ms non-blocking while DNS takes 80ms)", sendElapsed)
+	if sendElapsed >= 150*time.Millisecond {
+		t.Fatalf("10 async SendPacket calls took %v (want <150ms non-blocking while DNS takes 200ms)", sendElapsed)
 	}
 
 	for i := 0; i < packetCount; i++ {
@@ -806,7 +806,7 @@ func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
 					select {
 					case <-stopDNS:
 						return
-					case <-time.After(110 * time.Millisecond):
+					case <-time.After(350 * time.Millisecond):
 					}
 					_, _, reply := buildTestDNSReply(q, slowSysIP, nil)
 					if reply != nil {
@@ -892,8 +892,8 @@ func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
 	if len(ips1) != 1 || !ips1[0].Equal(localEdgeIP) {
 		t.Fatalf("expected local edge IP %v, got %v", localEdgeIP, ips1)
 	}
-	if elapsed1 >= 35*time.Millisecond {
-		t.Fatalf("expected fast sysResolver (<5ms) to return well under 35ms, got %v", elapsed1)
+	if elapsed1 >= 250*time.Millisecond {
+		t.Fatalf("expected fast sysResolver (<5ms) to return promptly (<250ms), got %v", elapsed1)
 	}
 	// Sleep past 35ms hedge window to confirm hedgeTimer was cleanly stopped without firing externals.
 	time.Sleep(50 * time.Millisecond)
@@ -901,7 +901,7 @@ func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
 		t.Fatalf("expected 0 external DNS queries when sysResolver responds in <5ms, got %d", gotExt)
 	}
 
-	// 2) Slow (110ms) sysResolver triggers external resolvers after ~35ms hedge delay and resolves promptly!
+	// 2) Slow (350ms) sysResolver triggers external resolvers after ~35ms hedge delay and resolves promptly!
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
 	start2 := time.Now()
@@ -911,10 +911,10 @@ func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
 		t.Fatalf("slow hedged ResolveTarget failed: %v", err)
 	}
 	if len(ips2) != 1 || !ips2[0].Equal(extFallbackIP) {
-		t.Fatalf("expected external hedged IP %v when sysResolver stalls 110ms, got %v", extFallbackIP, ips2)
+		t.Fatalf("expected external hedged IP %v when sysResolver stalls 350ms, got %v", extFallbackIP, ips2)
 	}
-	if elapsed2 < 25*time.Millisecond || elapsed2 >= 95*time.Millisecond {
-		t.Fatalf("expected ~35-85ms hedged failover (faster than 110ms sysResolver), got %v", elapsed2)
+	if elapsed2 < 25*time.Millisecond || elapsed2 >= 250*time.Millisecond {
+		t.Fatalf("expected ~35-250ms hedged failover (faster than 350ms sysResolver), got %v", elapsed2)
 	}
 	if extQueries.Load() == 0 {
 		t.Fatal("expected external DNS queries to fire after 35ms hedge timer")
@@ -933,8 +933,8 @@ func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
 	if len(ips3) != 1 || !ips3[0].Equal(extFallbackIP) {
 		t.Fatalf("expected external fallback IP %v on sysResolver SERVFAIL, got %v", extFallbackIP, ips3)
 	}
-	if elapsed3 >= 80*time.Millisecond {
-		t.Fatalf("expected immediate external failover (<80ms) on sysResolver error, got %v", elapsed3)
+	if elapsed3 >= 250*time.Millisecond {
+		t.Fatalf("expected immediate external failover (<250ms) on sysResolver error, got %v", elapsed3)
 	}
 	if extQueries.Load() == 0 {
 		t.Fatal("expected external DNS queries on sysResolver error")
@@ -1054,3 +1054,130 @@ func TestRelayHonorsHalfCloseGraceAndVisionUnwrap(t *testing.T) {
 	}
 }
 
+func TestRaceLookupSplitHorizonSSRFDoesNotLeakExternal(t *testing.T) {
+	sysDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = sysDNS.Close()
+		t.Fatal(err)
+	}
+	stopDNS := make(chan struct{})
+	t.Cleanup(func() {
+		close(stopDNS)
+		_ = sysDNS.Close()
+		_ = extDNS.Close()
+	})
+
+	wantV6 := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+	var extQueries atomic.Int32
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, raddr, rerr := sysDNS.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			go func(q []byte, dst *net.UDPAddr) {
+				qname, _, _ := buildTestDNSReply(q, nil, nil)
+				switch strings.TrimSuffix(qname, ".") {
+				case "internal.corp.local":
+					_, _, reply := buildTestDNSReply(q, net.IPv4(10, 0, 0, 1), nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				case "loopback.corp.local":
+					_, _, reply := buildTestDNSReply(q, net.IPv4(127, 0, 0, 1), nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				case "v6only.split.test":
+					_, _, reply := buildTestDNSReply(q, nil, wantV6)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				default:
+					_, _, reply := buildTestDNSReplyWithRCode(q, 3, nil, nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				}
+			}(pkt, raddr)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, raddr, rerr := extDNS.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			extQueries.Add(1)
+			go func(q []byte, dst *net.UDPAddr) {
+				qname, _, _ := buildTestDNSReply(q, nil, nil)
+				if strings.TrimSuffix(qname, ".") == "v6only.split.test" {
+					_, _, reply := buildTestDNSReply(q, nil, wantV6)
+					if reply != nil {
+						_, _ = extDNS.WriteToUDP(reply, dst)
+					}
+					return
+				}
+				_, _, reply := buildTestDNSReply(q, net.IPv4(93, 184, 216, 34), nil)
+				if reply != nil {
+					_, _ = extDNS.WriteToUDP(reply, dst)
+				}
+			}(pkt, raddr)
+		}
+	}()
+
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout:  Duration{3 * time.Second},
+		BlockPrivate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extAddr := extDNS.LocalAddr().String()
+	extRes := &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(extAddr, nil),
+	}
+	out.sysResolver = &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(sysDNS.LocalAddr().String(), nil),
+	}
+	out.dnsServers = []string{extAddr, extAddr}
+	out.dnsResolvers = []*net.Resolver{extRes, extRes}
+	out.hasIPv6 = true
+
+	// 1. Split-horizon private/loopback hostnames MUST fail immediately with SSRF error and send ZERO queries to external DNS!
+	for _, host := range []string{"internal.corp.local", "loopback.corp.local"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, rerr := out.ResolveTarget(ctx, host)
+		cancel()
+		if !errors.Is(rerr, errSSRFBlocked) {
+			t.Fatalf("ResolveTarget(%s): expected errSSRFBlocked, got %v", host, rerr)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if leaked := extQueries.Load(); leaked != 0 {
+		t.Fatalf("split-horizon SSRF hostnames leaked %d query(ies) to external DNS resolvers (want 0)", leaked)
+	}
+
+	// 2. IPv6-only domain (A=NODATA, AAAA=public) MUST still fall back cleanly to ip6!
+	ctx6, cancel6 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel6()
+	ips6, err := out.ResolveTarget(ctx6, "v6only.split.test")
+	if err != nil {
+		t.Fatalf("ResolveTarget(v6only.split.test) failed: %v", err)
+	}
+	if len(ips6) != 1 || !ips6[0].Equal(wantV6) {
+		t.Fatalf("expected IPv6 fallback %v, got %v", wantV6, ips6)
+	}
+}

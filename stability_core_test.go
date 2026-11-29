@@ -1006,3 +1006,339 @@ func TestRunFailsFastOnTCPBindConflict(t *testing.T) {
 	}
 	_ = rebindLn.Close()
 }
+
+// 11. Comprehensive SSRF blocking matrix across isNonPublicAddr, isBlockedIP, ResolveTarget, and Outbound.d.Control.
+func TestSSRFComprehensiveMatrix(t *testing.T) {
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout:  Duration{2 * time.Second},
+		BlockPrivate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.d.Control == nil {
+		t.Fatal("expected Outbound.d.Control to be installed when BlockPrivate is true")
+	}
+
+	if !isNonPublicAddr(netip.Addr{}) {
+		t.Fatal("expected invalid netip.Addr{} to be blocked")
+	}
+	if !isBlockedIP(nil) {
+		t.Fatal("expected nil net.IP to be blocked")
+	}
+
+	blocked := []string{
+		// RFC 1122 0.0.0.0/8 ("this" network)
+		"0.0.0.0",
+		"0.0.0.1",
+		"0.255.255.255",
+		// RFC 1918 & IPv6 ULA
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"fc00::1",
+		"fd12:3456::1",
+		// RFC 6598 CGNAT / Alibaba IMDS / Tailscale + IPv4-mapped IPv6
+		"100.64.0.1",
+		"100.100.100.100",
+		"100.100.100.200",
+		"100.127.255.254",
+		"::ffff:100.100.100.200",
+		// Loopback
+		"127.0.0.1",
+		"::1",
+		"::ffff:127.0.0.1",
+		// Link-local / AWS IMDS
+		"169.254.169.254",
+		"fe80::1",
+		"::ffff:169.254.169.254",
+		// Special-purpose / TEST-NET / Benchmarking / Reserved / Broadcast
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.18.0.1",
+		"198.19.255.254",
+		"198.51.100.1",
+		"203.0.113.1",
+		"224.0.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		// IPv6 multicast & transition prefixes (NAT64, Teredo, 6to4, deprecated ::/96)
+		"ff01::1",
+		"ff02::1",
+		"64:ff9b::a9fe:a9fe",
+		"64:ff9b:1::1",
+		"2001::1",
+		"2002:a9fe:a9fe::1",
+		"::127.0.0.1",
+		"::0.0.0.1",
+	}
+	for _, s := range blocked {
+		addr := netip.MustParseAddr(s)
+		if !isNonPublicAddr(addr) {
+			t.Errorf("isNonPublicAddr(%s) = false, want true", s)
+		}
+		if ip := net.ParseIP(s); ip != nil && !isBlockedIP(ip) {
+			t.Errorf("isBlockedIP(%s) = false, want true", s)
+		}
+		if err := out.d.Control("tcp", net.JoinHostPort(s, "80"), nil); err == nil {
+			t.Errorf("Outbound.d.Control(%s:80) = nil, want SSRF block error", s)
+		}
+		if _, err := out.ResolveTarget(context.Background(), s); err == nil {
+			t.Errorf("ResolveTarget(%s) = nil error, want SSRF block error", s)
+		}
+	}
+
+	// Zone-scoped IPv6 must also be rejected.
+	if !isNonPublicAddr(netip.MustParseAddr("fe80::1%eth0")) {
+		t.Errorf("expected zoned %s to be blocked", "fe80::1%eth0")
+	}
+
+	allowed := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"93.184.216.34",
+		"100.63.255.255",
+		"100.128.0.0",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
+		"2606:2800:220:1:248:1893:25c8:1946",
+	}
+	for _, s := range allowed {
+		addr := netip.MustParseAddr(s)
+		if isNonPublicAddr(addr) {
+			t.Errorf("isNonPublicAddr(%s) = true, want false for public IP", s)
+		}
+		if ip := net.ParseIP(s); ip == nil || isBlockedIP(ip) {
+			t.Errorf("isBlockedIP(%s) = true, want false for public IP", s)
+		}
+		if err := out.d.Control("tcp", net.JoinHostPort(s, "443"), nil); err != nil {
+			t.Errorf("Outbound.d.Control(%s:443) unexpectedly blocked: %v", s, err)
+		}
+	}
+}
+
+// 12. SWR dnsEntry.refreshing must never stay wedged true when a refresh goroutine joins a dying inFlight failure.
+func TestOutboundSWRRefreshingNeverWedgesOnInFlightFailure(t *testing.T) {
+	out := newOut(t)
+	const host = "swr-nonwedge.example.test"
+	oldIP := net.IPv4(93, 184, 216, 10)
+	newIP := net.IPv4(93, 184, 216, 34)
+
+	// Seed a stale entry inside the 30-minute SWR window with refreshing=false.
+	out.dnsMu.Lock()
+	out.dnsCache[host] = dnsEntry{
+		ips:        []net.IP{oldIP},
+		expiresAt:  time.Now().Add(-time.Minute),
+		refreshing: false,
+	}
+	out.dnsMu.Unlock()
+
+	// Simulate the exact race: prior inFlight call c1 already cleared refreshing in doLookupAndCache
+	// and is about to finish failing before deleting itself from out.inFlight.
+	dying := &dnsFlightCall{
+		done: make(chan struct{}),
+		err:  errors.New("transient upstream dns failure"),
+	}
+	out.flightMu.Lock()
+	out.inFlight[host] = dying
+	out.flightMu.Unlock()
+
+	// LookupCachedIPs returns stale IP immediately, sets refreshing=true, and spawns SWR goroutine
+	// that joins the dying inFlight call.
+	got, ok := out.LookupCachedIPs(host)
+	if !ok || len(got) != 1 || !got[0].Equal(oldIP) {
+		t.Fatalf("expected stale SWR hit %v, got ok=%v ips=%v", oldIP, ok, got)
+	}
+
+	// Finish the dying inFlight call (without calling clearDNSRefreshing again, matching c1's exact race!).
+	time.Sleep(15 * time.Millisecond)
+	out.flightMu.Lock()
+	delete(out.inFlight, host)
+	out.flightMu.Unlock()
+	close(dying.done)
+
+	// SWR goroutine MUST clear cur.refreshing instead of leaving it wedged true for 30 minutes!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		out.dnsMu.RLock()
+		cur := out.dnsCache[host]
+		out.dnsMu.RUnlock()
+		if !cur.refreshing {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out.dnsMu.RLock()
+	stillWedged := out.dnsCache[host].refreshing
+	out.dnsMu.RUnlock()
+	if stillWedged {
+		t.Fatal("dnsEntry.refreshing stayed wedged true after SWR goroutine joined failing inFlight call")
+	}
+
+	// Next LookupCachedIPs must successfully trigger a fresh SWR refresh and update dnsCache to newIP!
+	refreshed := make(chan struct{}, 1)
+	out.lookupIP = func(ctx context.Context, network, h string) ([]net.IP, error) {
+		select {
+		case refreshed <- struct{}{}:
+		default:
+		}
+		return []net.IP{newIP}, nil
+	}
+	_, ok = out.LookupCachedIPs(host)
+	if !ok {
+		t.Fatal("expected SWR hit on retry")
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SWR did not trigger a new refresh after previous failure")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		out.dnsMu.RLock()
+		cur := out.dnsCache[host]
+		out.dnsMu.RUnlock()
+		if len(cur.ips) == 1 && cur.ips[0].Equal(newIP) && !cur.refreshing {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("dnsCache was not updated to newIP after SWR recovery")
+}
+
+// 13. IPv6 outbound.bind sets hasIPv4=false/hasIPv6=true, skips IPv4 A queries, filters v4 IPs, and routes UDP over udp6.
+func TestOutboundIPv6BindRoutingAndUDP(t *testing.T) {
+	out, err := NewOutbound(OutboundConfig{
+		Bind:        "::1",
+		DialTimeout: Duration{2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewOutbound with IPv6 bind ::1 failed: %v", err)
+	}
+	if out.hasIPv4 {
+		t.Fatal("expected hasIPv4 == false when outbound.bind is IPv6")
+	}
+	if !out.hasIPv6 {
+		t.Fatal("expected hasIPv6 == true when outbound.bind is IPv6")
+	}
+
+	v4IP := net.IPv4(93, 184, 216, 34)
+	v6IP := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+	filtered := out.filterRoutableIPs([]net.IP{v4IP, v6IP})
+	if len(filtered) != 1 || !filtered[0].Equal(v6IP) {
+		t.Fatalf("filterRoutableIPs for IPv6 bind returned %v, want [%v]", filtered, v6IP)
+	}
+
+	var mu sync.Mutex
+	var queriedProtos []string
+	out.lookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
+		mu.Lock()
+		queriedProtos = append(queriedProtos, network)
+		mu.Unlock()
+		if network == "ip6" {
+			return []net.IP{v6IP}, nil
+		}
+		return []net.IP{v4IP}, nil
+	}
+
+	ips, err := out.ResolveTarget(context.Background(), "dualstack-v6bind.example.test")
+	if err != nil {
+		t.Fatalf("ResolveTarget with IPv6 bind failed: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(v6IP) {
+		t.Fatalf("expected IPv6 target %v, got %v", v6IP, ips)
+	}
+	mu.Lock()
+	for _, p := range queriedProtos {
+		if p == "ip4" {
+			mu.Unlock()
+			t.Fatalf("IPv6-bound Outbound unexpectedly queried ip4 (protos=%v)", queriedProtos)
+		}
+	}
+	mu.Unlock()
+
+	// Verify UDPManager.sendResolved respects hasIPv4=false/hasIPv6=true.
+	udpMgr := NewUDPManager(out, 10*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	// IPv4-only destination with IPv6 bind must return an address-family mismatch error cleanly.
+	if err := udpMgr.sendResolved("v6bind:v4only", []net.IP{net.IPv4(127, 0, 0, 1)}, 9999, []byte("x"), nil, 0); err == nil {
+		t.Fatal("expected IPv4-only dst with IPv6 outbound.bind to fail cleanly")
+	}
+
+	// If host supports IPv6 loopback UDP, verify mixed [v4, v6] resolves to ::1 over udp6 and echoes cleanly!
+	echo6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+	if err != nil {
+		return
+	}
+	t.Cleanup(func() { _ = echo6.Close() })
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, raddr, rerr := echo6.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			_, _ = echo6.WriteToUDP(buf[:n], raddr)
+		}
+	}()
+	echoPort := echo6.LocalAddr().(*net.UDPAddr).Port
+	echoCh := make(chan string, 1)
+	err = udpMgr.sendResolved(
+		"v6bind:mixed",
+		[]net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		echoPort,
+		[]byte("ipv6-bind-udp-ok"),
+		func(_ string, _ int, resp []byte) error {
+			echoCh <- string(resp)
+			return nil
+		},
+		0,
+	)
+	if err != nil {
+		t.Fatalf("UDP sendResolved with IPv6 bind failed: %v", err)
+	}
+	select {
+	case got := <-echoCh:
+		if got != "ipv6-bind-udp-ok" {
+			t.Fatalf("unexpected IPv6 UDP echo: got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for IPv6-bound UDP echo")
+	}
+}
+
+// 14. Config.validate rejects negative Limits and negative Outbound.DialTimeout.
+func TestConfigLimitsRejectNegativeValues(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Listeners: []ListenerConfig{{Type: "socks5", Listen: "127.0.0.1:1080"}},
+		}
+	}
+	if err := base().validate(); err != nil {
+		t.Fatalf("expected valid zero-default Limits to pass validate(), got %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"negative max_conns", func(c *Config) { c.Limits.MaxConns = -1 }},
+		{"negative max_conns_per_ip", func(c *Config) { c.Limits.MaxConnsPerIP = -5 }},
+		{"negative ban_after_failures", func(c *Config) { c.Limits.BanAfterFailures = -2 }},
+		{"negative idle_timeout", func(c *Config) { c.Limits.IdleTimeout = Duration{-time.Second} }},
+		{"negative handshake_timeout", func(c *Config) { c.Limits.HandshakeTimeout = Duration{-time.Second} }},
+		{"negative ban_duration", func(c *Config) { c.Limits.BanDuration = Duration{-time.Second} }},
+		{"negative shutdown_grace", func(c *Config) { c.Limits.ShutdownGrace = Duration{-time.Second} }},
+		{"negative dial_timeout", func(c *Config) { c.Outbound.DialTimeout = Duration{-time.Second} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.mutate(c)
+			if err := c.validate(); err == nil {
+				t.Fatalf("expected validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

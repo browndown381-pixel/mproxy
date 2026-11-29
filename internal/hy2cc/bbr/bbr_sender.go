@@ -2,6 +2,7 @@ package bbr
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -336,17 +337,25 @@ func (b *bbrSender) OnPacketSent(
 	b.pacer.SentPacket(sentTime, bytes)
 
 	b.lastSentPacket = packetNumber
+	// apernet/quic-go's sentPacketHandler.SentPacket adds `bytes` to `bytesInFlight`
+	// before invoking OnPacketSent, so `bytesInFlight` is post-send.
+	priorInFlight := bytesInFlight
 	if isRetransmittable {
-		b.bytesInFlight = bytesInFlight + bytes
-	} else {
-		b.bytesInFlight = bytesInFlight
+		priorInFlight -= bytes
+		if priorInFlight < 0 {
+			priorInFlight = 0
+		}
 	}
+	if bytesInFlight < 0 {
+		bytesInFlight = 0
+	}
+	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
+	if priorInFlight == 0 {
 		b.exitingQuiescence = true
 	}
 
-	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, priorInFlight, isRetransmittable)
 }
 
 // CanSend implements the SendAlgorithm interface.
@@ -635,7 +644,12 @@ func (b *bbrSender) getMinRtt() time.Duration {
 // Computes the target congestion window using the specified gain.
 func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount {
 	bdp := bdpFromRttAndBandwidth(b.getMinRtt(), b.bandwidthEstimate())
-	congestionWindow := congestion.ByteCount(gain * float64(bdp))
+	var congestionWindow congestion.ByteCount
+	if cwndF := gain * float64(bdp); cwndF >= float64(math.MaxInt64) {
+		congestionWindow = congestion.ByteCount(math.MaxInt64)
+	} else if cwndF > 0 {
+		congestionWindow = congestion.ByteCount(cwndF)
+	}
 
 	// BDP estimate will be zero if no bandwidth samples are available yet.
 	if congestionWindow == 0 {
@@ -925,13 +939,21 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 	}
 
 	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
+	var ackHeight congestion.ByteCount
 	if b.isAtFullBandwidth {
 		// Add the max recently measured ack aggregation to CWND.
-		targetWindow += b.sampler.MaxAckHeight()
+		ackHeight = b.sampler.MaxAckHeight()
 	} else if b.enableAckAggregationDuringStartup {
 		// Add the most recent excess acked.  Because CWND never decreases in
 		// STARTUP, this will automatically create a very localized max filter.
-		targetWindow += excessAcked
+		ackHeight = excessAcked
+	}
+	if ackHeight > 0 {
+		if targetWindow > congestion.ByteCount(math.MaxInt64)-ackHeight {
+			targetWindow = congestion.ByteCount(math.MaxInt64)
+		} else {
+			targetWindow += ackHeight
+		}
 	}
 
 	// Instead of immediately setting the target CWND as the new one, BBR grows
@@ -1007,7 +1029,12 @@ func (b *bbrSender) debugPrint(format string, a ...any) {
 }
 
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
-	return congestion.ByteCount(rtt) * congestion.ByteCount(bandwidth) / congestion.ByteCount(BytesPerSecond) / congestion.ByteCount(time.Second)
+	return bytesFromBandwidthAndTimeDelta(bandwidth, rtt)
+}
+
+// BDPFromRttAndBandwidth exposes overflow-safe BDP calculation for regression testing.
+func BDPFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
+	return bdpFromRttAndBandwidth(rtt, bandwidth)
 }
 
 func GetInitialPacketSize(addr net.Addr) congestion.ByteCount {

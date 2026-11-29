@@ -2,6 +2,7 @@ package brutal
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -12,6 +13,8 @@ import (
 )
 
 const (
+	minBrutalBps               = 65536 // 64 KiB/s floor to avoid pacer div-by-zero / multi-minute stalls
+	defaultBrutalRTT           = 100 * time.Millisecond
 	pktInfoSlotCount           = 5 // slot index is based on seconds, so this is basically how many seconds we sample
 	minSampleCount             = 50
 	minAckRate                 = 0.8
@@ -43,6 +46,12 @@ type pktInfo struct {
 }
 
 func NewBrutalSender(bps uint64) *BrutalSender {
+	if bps < minBrutalBps {
+		bps = minBrutalBps
+	}
+	if bps > math.MaxInt64 {
+		bps = math.MaxInt64
+	}
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
 	bs := &BrutalSender{
 		bps:             congestion.ByteCount(bps),
@@ -51,9 +60,24 @@ func NewBrutalSender(bps uint64) *BrutalSender {
 		debug:           debug,
 	}
 	bs.pacer = common.NewPacer(func() congestion.ByteCount {
-		return congestion.ByteCount(float64(bs.bps) / bs.ackRate)
+		rate := float64(bs.bps) / bs.ackRate
+		if rate >= float64(math.MaxInt64) {
+			return congestion.ByteCount(math.MaxInt64)
+		}
+		v := congestion.ByteCount(rate)
+		if v < minBrutalBps {
+			return minBrutalBps
+		}
+		return v
 	})
 	return bs
+}
+
+func (b *BrutalSender) smoothedRTT() time.Duration {
+	if b.rttStats == nil {
+		return defaultBrutalRTT
+	}
+	return b.rttStats.SmoothedRTT()
 }
 
 func (b *BrutalSender) SetRTTStatsProvider(rttStats congestion.RTTStatsProvider) {
@@ -73,13 +97,25 @@ func (b *BrutalSender) CanSend(bytesInFlight congestion.ByteCount) bool {
 }
 
 func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
-	rtt := b.rttStats.SmoothedRTT()
+	rtt := b.smoothedRTT()
 	if rtt <= 0 {
 		return 10240
 	}
-	cwnd := congestion.ByteCount(float64(b.bps) * rtt.Seconds() * congestionWindowMultiplier / b.ackRate)
+	maxCwnd := congestion.MaxCongestionWindowPackets * b.maxDatagramSize
+	cwndF := float64(b.bps) * rtt.Seconds() * congestionWindowMultiplier / b.ackRate
+	var cwnd congestion.ByteCount
+	if maxCwnd > 0 && cwndF >= float64(maxCwnd) {
+		cwnd = maxCwnd
+	} else if cwndF >= float64(math.MaxInt64) {
+		cwnd = congestion.ByteCount(math.MaxInt64)
+	} else {
+		cwnd = congestion.ByteCount(cwndF)
+	}
 	if cwnd < b.maxDatagramSize {
 		cwnd = b.maxDatagramSize
+	}
+	if maxCwnd > 0 && cwnd > maxCwnd {
+		cwnd = maxCwnd
 	}
 	return cwnd
 }
@@ -105,6 +141,9 @@ func (b *BrutalSender) OnCongestionEvent(number congestion.PacketNumber, lostByt
 func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, eventTime time.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
 	currentTimestamp := eventTime.Unix()
 	slot := currentTimestamp % pktInfoSlotCount
+	if slot < 0 {
+		slot += pktInfoSlotCount
+	}
 	if b.pktInfoSlots[slot].Timestamp == currentTimestamp {
 		b.pktInfoSlots[slot].LossCount += uint64(len(lostPackets))
 		b.pktInfoSlots[slot].AckCount += uint64(len(ackedPackets))
@@ -118,6 +157,9 @@ func (b *BrutalSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, e
 }
 
 func (b *BrutalSender) SetMaxDatagramSize(size congestion.ByteCount) {
+	if size <= 0 {
+		return
+	}
 	b.maxDatagramSize = size
 	b.pacer.SetMaxDatagramSize(size)
 	if b.debug {
@@ -140,7 +182,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 		if b.canPrintAckRate(currentTimestamp) {
 			b.lastAckPrintTimestamp = currentTimestamp
 			b.debugPrint("Not enough samples (total=%d, ack=%d, loss=%d, rtt=%d)",
-				ackCount+lossCount, ackCount, lossCount, b.rttStats.SmoothedRTT().Milliseconds())
+				ackCount+lossCount, ackCount, lossCount, b.smoothedRTT().Milliseconds())
 		}
 		return
 	}
@@ -150,7 +192,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 		if b.canPrintAckRate(currentTimestamp) {
 			b.lastAckPrintTimestamp = currentTimestamp
 			b.debugPrint("ACK rate too low: %.2f, clamped to %.2f (total=%d, ack=%d, loss=%d, rtt=%d)",
-				rate, minAckRate, ackCount+lossCount, ackCount, lossCount, b.rttStats.SmoothedRTT().Milliseconds())
+				rate, minAckRate, ackCount+lossCount, ackCount, lossCount, b.smoothedRTT().Milliseconds())
 		}
 		return
 	}
@@ -158,7 +200,7 @@ func (b *BrutalSender) updateAckRate(currentTimestamp int64) {
 	if b.canPrintAckRate(currentTimestamp) {
 		b.lastAckPrintTimestamp = currentTimestamp
 		b.debugPrint("ACK rate: %.2f (total=%d, ack=%d, loss=%d, rtt=%d)",
-			rate, ackCount+lossCount, ackCount, lossCount, b.rttStats.SmoothedRTT().Milliseconds())
+			rate, ackCount+lossCount, ackCount, lossCount, b.smoothedRTT().Milliseconds())
 	}
 }
 

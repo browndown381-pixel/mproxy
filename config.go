@@ -171,6 +171,31 @@ func setDefaults(c *Config) {
 }
 
 func (c *Config) validate() error {
+	l := c.Limits
+	if l.MaxConns < 0 {
+		return fmt.Errorf("limits.max_conns must be non-negative (got %d)", l.MaxConns)
+	}
+	if l.MaxConnsPerIP < 0 {
+		return fmt.Errorf("limits.max_conns_per_ip must be non-negative (got %d)", l.MaxConnsPerIP)
+	}
+	if l.BanAfterFailures < 0 {
+		return fmt.Errorf("limits.ban_after_failures must be non-negative (got %d)", l.BanAfterFailures)
+	}
+	if l.IdleTimeout.Duration < 0 {
+		return fmt.Errorf("limits.idle_timeout must be non-negative (got %v)", l.IdleTimeout.Duration)
+	}
+	if l.HandshakeTimeout.Duration < 0 {
+		return fmt.Errorf("limits.handshake_timeout must be non-negative (got %v)", l.HandshakeTimeout.Duration)
+	}
+	if l.BanDuration.Duration < 0 {
+		return fmt.Errorf("limits.ban_duration must be non-negative (got %v)", l.BanDuration.Duration)
+	}
+	if l.ShutdownGrace.Duration < 0 {
+		return fmt.Errorf("limits.shutdown_grace must be non-negative (got %v)", l.ShutdownGrace.Duration)
+	}
+	if c.Outbound.DialTimeout.Duration < 0 {
+		return fmt.Errorf("outbound.dial_timeout must be non-negative (got %v)", c.Outbound.DialTimeout.Duration)
+	}
 	if len(c.Listeners) == 0 {
 		return fmt.Errorf("no listeners configured")
 	}

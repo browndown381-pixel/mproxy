@@ -2,6 +2,7 @@ package bbr
 
 import (
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/apernet/quic-go/congestion"
@@ -185,7 +186,7 @@ func (m *maxAckHeightTracker) Update(
 	expectedBytesAcked := bytesFromBandwidthAndTimeDelta(bandwidthEstimate, aggregationDelta)
 	// Reset the current aggregation epoch as soon as the ack arrival rate is less
 	// than or equal to the max bandwidth.
-	if m.aggregationEpochBytes <= congestion.ByteCount(m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked)) {
+	if float64(m.aggregationEpochBytes) <= m.ackAggregationBandwidthThreshold*float64(expectedBytesAcked) {
 		// Reset to start measuring a new aggregation epoch.
 		m.aggregationEpochBytes = bytesAcked
 		m.aggregationEpochStartTime = ackTime
@@ -909,8 +910,24 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if bandwidth == 0 || delta <= 0 {
+		return 0
+	}
+	const divisor = uint64(time.Second) * 8
+	hi, lo := bits.Mul64(uint64(bandwidth), uint64(delta))
+	if hi >= divisor {
+		return congestion.ByteCount(math.MaxInt64)
+	}
+	q, _ := bits.Div64(hi, lo, divisor)
+	if q > math.MaxInt64 {
+		return congestion.ByteCount(math.MaxInt64)
+	}
+	return congestion.ByteCount(q)
+}
+
+// BytesFromBandwidthAndTimeDelta exposes overflow-safe bandwidth*delta conversion for regression testing.
+func BytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
+	return bytesFromBandwidthAndTimeDelta(bandwidth, delta)
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
