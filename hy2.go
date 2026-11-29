@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -99,18 +101,18 @@ func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *
 
 	// 关键优化：
 	// 1. DisablePathMTUDiscovery: true 彻底杜绝 PPPoE / TUN / 跨网运营商丢弃 1452B 大包探测帧引发的拥塞窗口雪崩
-	// 2. MaxIncomingStreams: 4096 消除浏览器高并发打开多标签页时的流排队阻塞
+	// 2. OOM-safe 高吞吐接收窗口与 1024 并发流上限，兼顾多标签页并发与低内存 VPS 防 OOM
 	quicCfg := &quic.Config{
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
-		MaxIncomingStreams:             4096,
+		MaxIncomingStreams:             1024,
 		MaxIncomingUniStreams:          1024,
 		MaxIdleTimeout:                 lim.IdleTimeout.Duration,
 		KeepAlivePeriod:                15 * time.Second,
-		InitialStreamReceiveWindow:     8 * 1024 * 1024,
-		InitialConnectionReceiveWindow: 32 * 1024 * 1024,
-		MaxStreamReceiveWindow:         16 * 1024 * 1024,
-		MaxConnectionReceiveWindow:     64 * 1024 * 1024,
+		InitialStreamReceiveWindow:     2 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+		MaxStreamReceiveWindow:         6 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     16 * 1024 * 1024,
 		Allow0RTT:                      true,
 	}
 
@@ -282,7 +284,7 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 		if hasAuth {
 			h.guard.Fail(clientIP)
 		}
-		writeH3Masquerade(authStream)
+		writeH3Masquerade(ctx, authStream, h.masquerade)
 		_ = authStream.Close()
 		return
 	}
@@ -310,14 +312,65 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	defer cancelSess()
 	go h.handleDatagrams(sessCtx, sess)
 
-	// 3. 循环接收客户端的 TCP 代理请求流 (0x401)
+	// 3. 循环接收客户端的 TCP 代理请求流 (0x401)，并按单会话与全局 Guard 并发预算限流
+	streamSem := make(chan struct{}, hy2SessionStreamLimit(h.lim))
 	for {
 		stream, err := sess.AcceptStream(ctx)
 		if err != nil {
 			return
 		}
-		go h.handleTCPStream(sessCtx, sess, stream)
+		if !h.acquireStreamSlot(streamSem) {
+			stats.Rejected.Add(1)
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+			_ = stream.Close()
+			continue
+		}
+		go func(st quic.Stream) {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("panic in hy2 tcp stream", "panic", r)
+				}
+				h.releaseStreamSlot(streamSem)
+			}()
+			h.handleTCPStream(sessCtx, sess, st)
+		}(stream)
 	}
+}
+
+func hy2SessionStreamLimit(lim Limits) int {
+	n := lim.MaxConnsPerIP
+	if n < 256 {
+		n = 256
+	}
+	if n > 1024 {
+		n = 1024
+	}
+	return n
+}
+
+func (h *hy2Handler) acquireStreamSlot(sessionSem chan struct{}) bool {
+	select {
+	case sessionSem <- struct{}{}:
+	default:
+		return false
+	}
+	if h.guard != nil && h.guard.sem != nil {
+		select {
+		case h.guard.sem <- struct{}{}:
+		default:
+			<-sessionSem
+			return false
+		}
+	}
+	return true
+}
+
+func (h *hy2Handler) releaseStreamSlot(sessionSem chan struct{}) {
+	if h.guard != nil && h.guard.sem != nil {
+		<-h.guard.sem
+	}
+	<-sessionSem
 }
 
 // selectHy2BrutalTx 仅当服务端显式配置了 maxTx (down_mbps > 0) 且客户端声明了 clientRx > 0 时返回实际 Brutal 发送速率，否则返回 0 表示启用 BBR
@@ -328,47 +381,168 @@ func selectHy2BrutalTx(maxTx, clientRx uint64) uint64 {
 	return 0
 }
 
-// buildHy2AuthResponseFrame 构造官方 Hysteria 2 认证成功 HTTP/3 HEADERS 帧 (:status=233, hysteria-udp, hysteria-cc-rx)
+const (
+	hy2PaddingMinLen     = 64
+	hy2PaddingMaxLen     = 256
+	maxHy2MasqueradeBody = 256 * 1024
+)
+
+var hy2MasqueradeClient = &http.Client{
+	Timeout: 2 * time.Second,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 1500 * time.Millisecond,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Second,
+	},
+}
+
+func appendQPACKInt(dst []byte, prefixFlags byte, prefixBits uint, val uint64) []byte {
+	maxPrefix := uint64((1 << prefixBits) - 1)
+	if val < maxPrefix {
+		return append(dst, prefixFlags|byte(val))
+	}
+	dst = append(dst, prefixFlags|byte(maxPrefix))
+	val -= maxPrefix
+	for val >= 128 {
+		dst = append(dst, byte((val&0x7f)|0x80))
+		val >>= 7
+	}
+	return append(dst, byte(val))
+}
+
+func appendQPACKLiteralHeader(dst []byte, name, value string) []byte {
+	dst = appendQPACKInt(dst, 0x20, 3, uint64(len(name)))
+	dst = append(dst, name...)
+	dst = appendQPACKInt(dst, 0x00, 7, uint64(len(value)))
+	dst = append(dst, value...)
+	return dst
+}
+
+func randomHy2Padding() string {
+	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	var lenBuf [2]byte
+	_, _ = crand.Read(lenBuf[:])
+	padLen := hy2PaddingMinLen + int(binary.BigEndian.Uint16(lenBuf[:]))%(hy2PaddingMaxLen-hy2PaddingMinLen+1)
+	raw := make([]byte, padLen)
+	_, _ = crand.Read(raw)
+	for i, b := range raw {
+		raw[i] = alphabet[int(b)%len(alphabet)]
+	}
+	return string(raw)
+}
+
+// buildHy2AuthResponseFrame 构造官方 Hysteria 2 认证成功 HTTP/3 HEADERS 帧 (:status=233, hysteria-udp, hysteria-cc-rx, hysteria-padding)
 func buildHy2AuthResponseFrame(udpEnabled bool, maxRx uint64) []byte {
 	udpVal := "false"
 	if udpEnabled {
 		udpVal = "true"
 	}
-	rxVal := strconv.FormatUint(maxRx, 10)
+	rxVal := "auto"
+	if maxRx > 0 {
+		rxVal = strconv.FormatUint(maxRx, 10)
+	}
+	padVal := randomHy2Padding()
 
-	qpackPayload := make([]byte, 0, 64)
+	qpackPayload := make([]byte, 0, 96+len(padVal))
 	qpackPayload = append(qpackPayload,
 		0x00, 0x00, // QPACK Prefix: Required Insert Count = 0, Base = 0
 		0x5f, 0x30, 0x03, '2', '3', '3', // :status = 233 (Static Table 63 = 15 + 48)
-		0x27, 0x05, 'h', 'y', 's', 't', 'e', 'r', 'i', 'a', '-', 'u', 'd', 'p', byte(len(udpVal)),
 	)
-	qpackPayload = append(qpackPayload, udpVal...)
-	qpackPayload = append(qpackPayload,
-		0x27, 0x07, 'h', 'y', 's', 't', 'e', 'r', 'i', 'a', '-', 'c', 'c', '-', 'r', 'x', byte(len(rxVal)),
-	)
-	qpackPayload = append(qpackPayload, rxVal...)
+	qpackPayload = appendQPACKLiteralHeader(qpackPayload, "hysteria-udp", udpVal)
+	qpackPayload = appendQPACKLiteralHeader(qpackPayload, "hysteria-cc-rx", rxVal)
+	qpackPayload = appendQPACKLiteralHeader(qpackPayload, "hysteria-padding", padVal)
 
-	frame := make([]byte, 0, 4+len(qpackPayload))
+	frame := make([]byte, 0, 8+len(qpackPayload))
 	frame = append(frame, 0x01) // HTTP/3 Frame Type: HEADERS
 	frame = quicvarint.Append(frame, uint64(len(qpackPayload)))
 	frame = append(frame, qpackPayload...)
 	return frame
 }
 
-// writeH3Masquerade 向主动探测者或普通 HTTP/3 浏览器返回标准的 200 OK HTML 响应帧
-func writeH3Masquerade(w io.Writer) {
-	qpackHdr := []byte{
-		0x00, 0x00, // QPACK Prefix
-		0xd9, // Indexed Static Table 25 -> :status = 200
-		0xf4, // Indexed Static Table 52 -> content-type = text/html; charset=utf-8
+func buildMasqueradeURL(masquerade string) string {
+	target := strings.TrimSpace(masquerade)
+	if target == "" {
+		return ""
 	}
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		return target
+	}
+	return "http://" + strings.TrimRight(target, "/") + "/"
+}
+
+func fetchHy2Masquerade(ctx context.Context, masquerade string) (statusCode int, contentType string, body []byte, ok bool) {
+	targetURL := buildMasqueradeURL(masquerade)
+	if targetURL == "" {
+		return 0, "", nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, "", nil, false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := hy2MasqueradeClient.Do(req)
+	if err != nil {
+		return 0, "", nil, false
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHy2MasqueradeBody))
+	if err != nil || len(data) == 0 {
+		return 0, "", nil, false
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "text/html; charset=utf-8"
+	}
+	return resp.StatusCode, ct, data, true
+}
+
+// writeH3Masquerade 向主动探测者或普通 HTTP/3 浏览器返回标准的 HTTP/3 伪装响应帧（优先抓取 masquerade，失败回退至内置页面）
+func writeH3Masquerade(ctx context.Context, w io.Writer, masquerade string) {
+	statusCode := http.StatusOK
+	contentType := "text/html; charset=utf-8"
 	body := []byte(embeddedHTML)
-	var buf bytes.Buffer
-	buf.WriteByte(0x01) // Frame: HEADERS
-	buf = *bytes.NewBuffer(quicvarint.Append(buf.Bytes(), uint64(len(qpackHdr))))
-	buf.Write(qpackHdr)
-	buf.WriteByte(0x00) // Frame: DATA
-	raw := quicvarint.Append(buf.Bytes(), uint64(len(body)))
+
+	if masquerade != "" {
+		if sc, ct, fetched, ok := fetchHy2Masquerade(ctx, masquerade); ok {
+			statusCode = sc
+			contentType = ct
+			body = fetched
+		}
+	}
+
+	var qpackHdr []byte
+	if statusCode == http.StatusOK && contentType == "text/html; charset=utf-8" {
+		qpackHdr = []byte{
+			0x00, 0x00, // QPACK Prefix
+			0xd9, // Indexed Static Table 25 -> :status = 200
+			0xf4, // Indexed Static Table 52 -> content-type = text/html; charset=utf-8
+		}
+	} else {
+		statusStr := strconv.Itoa(statusCode)
+		qpackHdr = make([]byte, 0, 32+len(contentType))
+		qpackHdr = append(qpackHdr, 0x00, 0x00, 0x5f, 0x30) // :status literal (Static Table 63)
+		qpackHdr = appendQPACKInt(qpackHdr, 0x00, 7, uint64(len(statusStr)))
+		qpackHdr = append(qpackHdr, statusStr...)
+		qpackHdr = appendQPACKLiteralHeader(qpackHdr, "content-type", contentType)
+	}
+
+	raw := make([]byte, 0, 16+len(qpackHdr)+len(body))
+	raw = append(raw, 0x01) // Frame: HEADERS
+	raw = quicvarint.Append(raw, uint64(len(qpackHdr)))
+	raw = append(raw, qpackHdr...)
+	raw = append(raw, 0x00) // Frame: DATA
+	raw = quicvarint.Append(raw, uint64(len(body)))
 	raw = append(raw, body...)
 	_, _ = w.Write(raw)
 }
@@ -498,10 +672,10 @@ func encodeHy2UDPFrames(sessID uint32, pktID uint16, addr string, payload []byte
 	addrBytes := []byte(addr)
 	varintLen := int(quicvarint.Len(uint64(len(addrBytes))))
 	hdrLen := 8 + varintLen + len(addrBytes)
-	maxChunk := maxSize - hdrLen
-	if maxChunk < 128 {
-		maxChunk = 512
+	if maxSize <= hdrLen {
+		return nil
 	}
+	maxChunk := maxSize - hdrLen
 
 	buildOne := func(fID, fCount uint8, chunk []byte) []byte {
 		pkt := make([]byte, 8, hdrLen+len(chunk))
@@ -559,7 +733,7 @@ func (h *hy2Handler) handleDatagrams(ctx context.Context, sess quic.Connection) 
 				var tooLarge *quic.DatagramTooLargeError
 				if errors.As(err, &tooLarge) {
 					newMax := 900
-					if tooLarge.MaxDataLen > 64 {
+					if tooLarge.MaxDataLen > 0 {
 						newMax = int(tooLarge.MaxDataLen)
 					}
 					maxDgramSize.Store(int32(newMax))

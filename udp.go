@@ -17,16 +17,17 @@ import (
 // ---------- UDP 缓冲池与会话管理 ----------
 
 const (
-	maxUDPSessions       = 4096
-	udpSocketBufferBytes = 256 * 1024
-	udpDNSConcurrency    = 64
-	udpFastDNSTimeout    = 5 * time.Millisecond
-	udpSlowDNSTimeout    = 3 * time.Second
-	udpReaperInterval    = 5 * time.Second
-	udpDNSMaxTTL         = 12 * time.Second
-	udpDNSMinTTL         = 2 * time.Second
-	udpMaxReadPoll       = 15 * time.Second
-	removedTombstoneCap  = 64
+	maxUDPSessions                 = 4096
+	udpSocketBufferBytes           = 256 * 1024
+	udpDNSConcurrency              = 64
+	udpFastDNSTimeout              = 5 * time.Millisecond
+	udpSlowDNSTimeout              = 3 * time.Second
+	udpReaperInterval              = 5 * time.Second
+	udpDNSMaxTTL                   = 12 * time.Second
+	udpDNSMinTTL                   = 2 * time.Second
+	udpMaxReadPoll                 = 15 * time.Second
+	removedTombstoneCap            = 64
+	maxConsecutiveUDPHandlerErrors = 16
 )
 
 var (
@@ -366,6 +367,17 @@ func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int
 	return err
 }
 
+func isPermanentUDPHandlerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 func (m *UDPManager) handleResponseLoop(ctx context.Context, sess *UDPSession) {
 	defer func() {
 		sess.cancel()
@@ -382,6 +394,7 @@ func (m *UDPManager) handleResponseLoop(ctx context.Context, sess *UDPSession) {
 	defer udpBufPool.Put(bp)
 	buf := *bp
 
+	consecutiveHandlerErrs := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -433,9 +446,19 @@ func (m *UDPManager) handleResponseLoop(ctx context.Context, sess *UDPSession) {
 
 			if handler != nil {
 				if err := handler(rHost, rPort, buf[:n]); err != nil {
-					slog.Debug("udp response send failed", "client", sess.clientAddr, "err", err)
-					return
+					if isPermanentUDPHandlerError(err) {
+						slog.Debug("udp response send failed permanently", "client", sess.clientAddr, "err", err)
+						return
+					}
+					consecutiveHandlerErrs++
+					slog.Debug("udp response transient send error", "client", sess.clientAddr, "consecutive", consecutiveHandlerErrs, "err", err)
+					if consecutiveHandlerErrs >= maxConsecutiveUDPHandlerErrors {
+						slog.Debug("udp response handler reached max consecutive failures", "client", sess.clientAddr, "consecutive", consecutiveHandlerErrs)
+						return
+					}
+					continue
 				}
+				consecutiveHandlerErrs = 0
 			}
 		}
 	}

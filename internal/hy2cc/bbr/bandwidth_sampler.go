@@ -199,12 +199,56 @@ func (m *maxAckHeightTracker) Update(
 	// Compute how many extra bytes were delivered vs max bandwidth.
 	extraBytesAcked := m.aggregationEpochBytes - expectedBytesAcked
 	newEvent := extraAckedEvent{
-		extraAcked: expectedBytesAcked,
+		extraAcked: extraBytesAcked,
 		bytesAcked: m.aggregationEpochBytes,
 		timeDelta:  aggregationDelta,
+		round:      roundTripCount,
 	}
 	m.maxAckHeightFilter.Update(newEvent, roundTripCount)
 	return extraBytesAcked
+}
+
+// MaxAckHeightTracker exposes maxAckHeightTracker for diagnostics and regression testing.
+type MaxAckHeightTracker struct {
+	inner *maxAckHeightTracker
+}
+
+func NewMaxAckHeightTracker(windowLength uint64) *MaxAckHeightTracker {
+	return &MaxAckHeightTracker{
+		inner: newMaxAckHeightTracker(roundTripCount(windowLength)),
+	}
+}
+
+func (t *MaxAckHeightTracker) Get() congestion.ByteCount {
+	return t.inner.Get()
+}
+
+func (t *MaxAckHeightTracker) BestRound() uint64 {
+	return uint64(t.inner.maxAckHeightFilter.GetBest().round)
+}
+
+func (t *MaxAckHeightTracker) SetReduceExtraAckedOnBandwidthIncrease(value bool) {
+	t.inner.SetReduceExtraAckedOnBandwidthIncrease(value)
+}
+
+func (t *MaxAckHeightTracker) Update(
+	bandwidthEstimate Bandwidth,
+	isNewMaxBandwidth bool,
+	round uint64,
+	lastSentPacketNumber congestion.PacketNumber,
+	lastAckedPacketNumber congestion.PacketNumber,
+	ackTime time.Time,
+	bytesAcked congestion.ByteCount,
+) congestion.ByteCount {
+	return t.inner.Update(
+		bandwidthEstimate,
+		isNewMaxBandwidth,
+		roundTripCount(round),
+		lastSentPacketNumber,
+		lastAckedPacketNumber,
+		ackTime,
+		bytesAcked,
+	)
 }
 
 func (m *maxAckHeightTracker) SetFilterWindowLength(length roundTripCount) {

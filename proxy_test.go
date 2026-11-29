@@ -799,14 +799,29 @@ func TestHy2UDPCodecAndQPACKAuth(t *testing.T) {
 		t.Fatalf("decoded headers mismatch: %+v", hdrs)
 	}
 
-	// 3. 验证服务端 233 认证成功响应帧编解码回环
+	// 3. 验证服务端 233 认证成功响应帧编解码回环 (maxRx==0 -> "auto" + hysteria-padding; maxRx>0 -> numeric)
 	respFrame := buildHy2AuthResponseFrame(true, 0)
 	respHdrs, err := readH3Headers(bufio.NewReader(bytes.NewReader(respFrame)))
 	if err != nil {
 		t.Fatalf("readH3Headers on auth response failed: %v", err)
 	}
-	if respHdrs[":status"] != "233" || respHdrs["hysteria-udp"] != "true" || respHdrs["hysteria-cc-rx"] != "0" {
+	if respHdrs[":status"] != "233" || respHdrs["hysteria-udp"] != "true" || respHdrs["hysteria-cc-rx"] != "auto" {
 		t.Fatalf("auth response headers mismatch: %+v", respHdrs)
+	}
+	if pad := respHdrs["hysteria-padding"]; len(pad) < 64 || len(pad) > 256 {
+		t.Fatalf("expected hysteria-padding length in [64,256], got len=%d", len(pad))
+	}
+
+	respFrameCap := buildHy2AuthResponseFrame(false, 12500000)
+	respHdrsCap, err := readH3Headers(bufio.NewReader(bytes.NewReader(respFrameCap)))
+	if err != nil {
+		t.Fatalf("readH3Headers on capped auth response failed: %v", err)
+	}
+	if respHdrsCap[":status"] != "233" || respHdrsCap["hysteria-udp"] != "false" || respHdrsCap["hysteria-cc-rx"] != "12500000" {
+		t.Fatalf("capped auth response headers mismatch: %+v", respHdrsCap)
+	}
+	if pad := respHdrsCap["hysteria-padding"]; len(pad) < 64 || len(pad) > 256 {
+		t.Fatalf("expected capped hysteria-padding length in [64,256], got len=%d", len(pad))
 	}
 }
 

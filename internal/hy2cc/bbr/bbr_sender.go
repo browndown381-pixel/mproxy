@@ -555,8 +555,39 @@ func (b *bbrSender) bandwidthEstimate() Bandwidth {
 	return b.maxBandwidth.GetBest()
 }
 
+// BandwidthEstimate returns the current bottleneck bandwidth estimate in bits per second.
+func (b *bbrSender) BandwidthEstimate() Bandwidth {
+	return b.bandwidthEstimate()
+}
+
+// BandwidthForPacer returns the current pacing rate in bytes per second fed to the pacer.
+func (b *bbrSender) BandwidthForPacer() congestion.ByteCount {
+	return b.bandwidthForPacer()
+}
+
+// PacingGain returns the current BBR pacing gain multiplier.
+func (b *bbrSender) PacingGain() float64 {
+	return b.pacingGain
+}
+
+// ModeName returns the current BBR state machine phase name.
+func (b *bbrSender) ModeName() string {
+	switch b.mode {
+	case bbrModeStartup:
+		return "STARTUP"
+	case bbrModeDrain:
+		return "DRAIN"
+	case bbrModeProbeBw:
+		return "PROBE_BW"
+	case bbrModeProbeRtt:
+		return "PROBE_RTT"
+	default:
+		return "UNKNOWN"
+	}
+}
+
 func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {
-	bps := congestion.ByteCount(float64(b.bandwidthEstimate()) * b.congestionWindowGain / float64(BytesPerSecond))
+	bps := congestion.ByteCount(b.PacingRate() / BytesPerSecond)
 	if bps < minBps {
 		// We need to make sure that the bandwidth value for pacer is never zero,
 		// otherwise it will go into an edge case where HasPacingBudget = false
@@ -569,7 +600,7 @@ func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {
 // Returns the current estimate of the RTT of the connection.  Outside of the
 // edge cases, this is minimum RTT.
 func (b *bbrSender) getMinRtt() time.Duration {
-	if b.minRtt != 0 {
+	if b.minRtt > 0 {
 		return b.minRtt
 	}
 	if b.rttStats == nil {
@@ -579,7 +610,7 @@ func (b *bbrSender) getMinRtt() time.Duration {
 	// gets acknowledged. This could only happen for QUIC crypto where we do not
 	// drop keys.
 	minRtt := b.rttStats.MinRTT()
-	if minRtt == 0 {
+	if minRtt <= 0 {
 		return 100 * time.Millisecond
 	} else {
 		return minRtt

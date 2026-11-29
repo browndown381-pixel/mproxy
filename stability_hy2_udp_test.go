@@ -1,11 +1,18 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +20,7 @@ import (
 	"mproxy/internal/hy2cc/bbr"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/quicvarint"
 )
 
 type mockRTTStats struct {
@@ -368,5 +376,572 @@ func TestUDPSendPacketNonBlockingSlowDNS(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for cached domain UDP echo")
+	}
+}
+
+type fakeBBRClock struct {
+	now time.Time
+}
+
+func (c *fakeBBRClock) Now() time.Time { return c.now }
+
+func TestBBRBandwidthForPacerPhases(t *testing.T) {
+	fc := &fakeBBRClock{now: time.Unix(1_700_000_000, 0)}
+	sender := bbr.NewBbrSender(fc, 1252)
+
+	// 1. STARTUP cold start (before SetRTTStatsProvider & before any bandwidth sample):
+	// bandwidthForPacer MUST use PacingRate(), NOT clamp to minBps (65536).
+	const minBps = congestion.ByteCount(65536)
+	coldNilRTT := sender.BandwidthForPacer()
+	if sender.ModeName() != "STARTUP" {
+		t.Fatalf("expected initial mode STARTUP, got %s", sender.ModeName())
+	}
+	if sender.BandwidthEstimate() != 0 {
+		t.Fatalf("expected 0 bandwidth estimate on cold start, got %d", sender.BandwidthEstimate())
+	}
+	if coldNilRTT <= minBps {
+		t.Fatalf("cold start bandwidthForPacer clamped to minBps=%d (got %d); expected PacingRate()-derived rate", minBps, coldNilRTT)
+	}
+	if want := congestion.ByteCount(sender.PacingRate() / bbr.BytesPerSecond); coldNilRTT != want {
+		t.Fatalf("cold start bandwidthForPacer=%d != PacingRate()/8=%d", coldNilRTT, want)
+	}
+
+	rtt := 50 * time.Millisecond
+	sender.SetRTTStatsProvider(mockRTTStats{minRTT: rtt, smoothedRTT: rtt})
+	coldWithRTT := sender.BandwidthForPacer()
+	if coldWithRTT <= coldNilRTT {
+		t.Fatalf("expected faster cold-start pacing with 50ms RTT than 100ms default: got %d vs %d", coldWithRTT, coldNilRTT)
+	}
+
+	// 2. Drive a constant 500 KB/s link (1250B every 2.5ms) with 50ms RTT and >=40 packets in flight
+	// so samples are non-app-limited and BBR transitions STARTUP -> DRAIN.
+	const (
+		pktSize = congestion.ByteCount(1250)
+		spacing = 2500 * time.Microsecond // 1250B / 2.5ms = 500,000 B/s
+	)
+	type sentPkt struct {
+		pn      congestion.PacketNumber
+		ackTime time.Time
+	}
+	var (
+		nextPN   congestion.PacketNumber = 1
+		inFlight congestion.ByteCount
+		queue    []sentPkt
+	)
+
+	sendOne := func() {
+		pn := nextPN
+		nextPN++
+		sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
+		inFlight += pktSize
+		queue = append(queue, sentPkt{pn: pn, ackTime: fc.now.Add(rtt)})
+	}
+
+	// Pre-fill 36 packets (45,000B > IW 40,064B and > BDP 25,000B) in 36ms (< 50ms RTT)
+	// so the first ack observes RTT=50ms (BDP=25,000B) while inFlight=45,000B stays above BDP
+	// and BBR transitions cleanly into DRAIN without immediately skipping to PROBE_BW.
+	for i := 0; i < 36; i++ {
+		sendOne()
+		fc.now = fc.now.Add(time.Millisecond)
+	}
+	fc.now = queue[0].ackTime
+
+	enteredDrain := false
+	for step := 0; step < 300; step++ {
+		sendOne()
+		if len(queue) > 0 && !fc.now.Before(queue[0].ackTime) {
+			p := queue[0]
+			queue = queue[1:]
+			prior := inFlight
+			inFlight -= pktSize
+			sender.OnCongestionEventEx(prior, fc.now, []congestion.AckedPacketInfo{
+				{PacketNumber: p.pn, BytesAcked: pktSize},
+			}, nil)
+			if sender.ModeName() == "DRAIN" {
+				enteredDrain = true
+				break
+			}
+		}
+		fc.now = fc.now.Add(spacing)
+	}
+	if !enteredDrain {
+		t.Fatalf("failed to transition BBR from STARTUP to DRAIN (current mode=%s, bw=%d)", sender.ModeName(), sender.BandwidthEstimate())
+	}
+
+	// 3. Verify DRAIN pacing rate is strictly LESS than bottleneck bandwidth (drainGain ~= 1/2.885),
+	// NOT 2.0x bottleneck bandwidth from congestionWindowGain.
+	bwBytesPerSec := congestion.ByteCount(sender.BandwidthEstimate() / bbr.BytesPerSecond)
+	drainPacerBps := sender.BandwidthForPacer()
+	if drainPacerBps >= bwBytesPerSec {
+		t.Fatalf("DRAIN bandwidthForPacer (%d B/s) must be < bottleneck bandwidth (%d B/s)", drainPacerBps, bwBytesPerSec)
+	}
+	if want := congestion.ByteCount(sender.PacingRate() / bbr.BytesPerSecond); drainPacerBps != want {
+		t.Fatalf("DRAIN bandwidthForPacer=%d != PacingRate()/8=%d", drainPacerBps, want)
+	}
+	// Verify the live pacer enforces the slower DRAIN rate (> 4ms per 1252B packet at ~173KB/s vs ~1.25ms at 1MB/s).
+	for i := 0; i < 16 && sender.HasPacingBudget(fc.now); i++ {
+		pn := nextPN
+		nextPN++
+		sender.OnPacketSent(fc.now, inFlight, pn, pktSize, false)
+	}
+	drainDelay := sender.TimeUntilSend(inFlight).Sub(fc.now)
+	if drainDelay < 4*time.Millisecond {
+		t.Fatalf("expected DRAIN pacer delay >= 4ms for ~173KB/s, got %v (pacerBps=%d)", drainDelay, drainPacerBps)
+	}
+
+	// 4. Ack in-flight packets without sending new ones so inFlight <= BDP and BBR enters PROBE_BW.
+	enteredProbeBW := false
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if p.ackTime.After(fc.now) {
+			fc.now = p.ackTime
+		}
+		prior := inFlight
+		inFlight -= pktSize
+		sender.OnCongestionEventEx(prior, fc.now, []congestion.AckedPacketInfo{
+			{PacketNumber: p.pn, BytesAcked: pktSize},
+		}, nil)
+		if sender.ModeName() == "PROBE_BW" {
+			enteredProbeBW = true
+			break
+		}
+	}
+	if !enteredProbeBW {
+		t.Fatalf("failed to transition BBR from DRAIN to PROBE_BW (current mode=%s)", sender.ModeName())
+	}
+
+	// 5. Step through PROBE_BW gain cycle phases and verify bandwidthForPacer tracks pacingGain (0.75/1.0/1.25),
+	// NEVER 2.0x cwndGain.
+	seenLow := false
+	seenCruise := false
+	seenHigh := false
+	for cycle := 0; cycle < 20; cycle++ {
+		fc.now = fc.now.Add(rtt + 5*time.Millisecond)
+		// Send a burst > 1.25*BDP (~35 packets) then ack 1 packet so updateGainCyclePhase can advance cleanly.
+		for j := 0; j < 2; j++ {
+			sendOne()
+			fc.now = fc.now.Add(spacing)
+		}
+		if len(queue) > 0 {
+			p := queue[0]
+			queue = queue[1:]
+			if p.ackTime.After(fc.now) {
+				fc.now = p.ackTime
+			}
+			prior := inFlight
+			inFlight -= pktSize
+			sender.OnCongestionEventEx(prior, fc.now, []congestion.AckedPacketInfo{
+				{PacketNumber: p.pn, BytesAcked: pktSize},
+			}, nil)
+		}
+		if sender.ModeName() != "PROBE_BW" {
+			continue
+		}
+		gain := sender.PacingGain()
+		pacerBps := sender.BandwidthForPacer()
+		bwBps := congestion.ByteCount(sender.BandwidthEstimate() / bbr.BytesPerSecond)
+		wantBps := congestion.ByteCount(sender.PacingRate() / bbr.BytesPerSecond)
+		if wantBps < minBps {
+			wantBps = minBps
+		}
+		if pacerBps != wantBps {
+			t.Fatalf("PROBE_BW bandwidthForPacer=%d != PacingRate()/8=%d (gain=%.2f)", pacerBps, wantBps, gain)
+		}
+		if pacerBps > congestion.ByteCount(1.35*float64(bwBps)) {
+			t.Fatalf("PROBE_BW bandwidthForPacer=%d inflated toward 2.0x cwndGain (bw=%d, gain=%.2f)", pacerBps, bwBps, gain)
+		}
+		switch {
+		case gain < 0.9:
+			seenLow = true
+			if pacerBps >= bwBps {
+				t.Fatalf("PROBE_BW 0.75x phase should pace below bw (%d >= %d)", pacerBps, bwBps)
+			}
+		case gain > 1.1:
+			seenHigh = true
+		default:
+			seenCruise = true
+		}
+	}
+	if !seenCruise || (!seenLow && !seenHigh) {
+		t.Fatalf("expected to observe multiple PROBE_BW pacingGain phases (seenLow=%v seenCruise=%v seenHigh=%v)", seenLow, seenCruise, seenHigh)
+	}
+}
+
+func TestBBRMaxAckHeightTrackerExtraAckedAndRound(t *testing.T) {
+	tracker := bbr.NewMaxAckHeightTracker(10)
+	tracker.SetReduceExtraAckedOnBandwidthIncrease(true)
+
+	t0 := time.Unix(1_700_000_000, 0)
+	bw100k := bbr.Bandwidth(100_000) * bbr.BytesPerSecond // 100 KB/s
+
+	// Start epoch at round 5 with 2000B (> expected 1000B after 10ms so epoch continues).
+	if got := tracker.Update(bw100k, false, 5, 10, 1, t0, 2000); got != 0 {
+		t.Fatalf("initial epoch start should return 0 extraAcked, got %d", got)
+	}
+
+	// 10ms later at round 5: expectedBytesAcked = 1000B, aggregationEpochBytes = 7000B -> extraBytesAcked = 6000B.
+	// Previously stored expectedBytesAcked (1000) and omitted round (0).
+	extra := tracker.Update(bw100k, false, 5, 20, 2, t0.Add(10*time.Millisecond), 5000)
+	if extra != 6000 {
+		t.Fatalf("expected returned extraBytesAcked=6000, got %d", extra)
+	}
+	if got := tracker.Get(); got != 6000 {
+		t.Fatalf("expected MaxAckHeight()=6000 (extraBytesAcked), got %d (buggy expectedBytesAcked would be 1000)", got)
+	}
+	if r := tracker.BestRound(); r != 5 {
+		t.Fatalf("expected stored event round=5, got %d", r)
+	}
+
+	// Bandwidth doubles at round 8 (isNewMaxBandwidth=true):
+	// Reinsertion recalculates best.extraAcked = 7000 - 2000 = 5000 and MUST reinsert at best.round=5 (not 0).
+	bw200k := bbr.Bandwidth(200_000) * bbr.BytesPerSecond
+	_ = tracker.Update(bw200k, true, 8, 30, 3, t0.Add(200*time.Millisecond), 1000) // starts new epoch at t0+200ms
+	if got := tracker.Get(); got != 5000 {
+		t.Fatalf("expected recalculated MaxAckHeight()=5000 after bw increase, got %d", got)
+	}
+	if r := tracker.BestRound(); r != 5 {
+		t.Fatalf("expected reinserted best round=5, got %d", r)
+	}
+
+	// At round 12 (12 - 5 = 7 <= window 10, whereas 12 - 0 = 12 > 10):
+	// A smaller sample MUST NOT prematurely expire the round-5 peak!
+	_ = tracker.Update(bw200k, false, 12, 40, 4, t0.Add(200*time.Millisecond), 1000) // delta=0 -> expected=0, extra=2000
+	if got := tracker.Get(); got != 5000 {
+		t.Fatalf("round-5 peak prematurely expired at round 12 (got %d, want 5000)", got)
+	}
+
+	// At round 16 (16 - 5 = 11 > window 10):
+	// The round-5 peak MUST now expire properly!
+	_ = tracker.Update(bw200k, false, 16, 50, 5, t0.Add(400*time.Millisecond), 500) // resets epoch
+	_ = tracker.Update(bw200k, false, 16, 60, 6, t0.Add(400*time.Millisecond), 700) // delta=0 -> extra=1200
+	if got := tracker.Get(); got != 2000 {
+		t.Fatalf("expected round-5 peak (5000) to expire by round 16 and promote round-12 sample (2000), got %d", got)
+	}
+	if r := tracker.BestRound(); r != 12 {
+		t.Fatalf("expected promoted best round=12, got %d", r)
+	}
+}
+
+func TestHy2AuthResponseAutoAndPadding(t *testing.T) {
+	seenLens := make(map[int]struct{})
+	seenLongPad := false
+	for i := 0; i < 64; i++ {
+		frame := buildHy2AuthResponseFrame(true, 0)
+		seenLens[len(frame)] = struct{}{}
+		hdrs, err := readH3Headers(bufio.NewReader(bytes.NewReader(frame)))
+		if err != nil {
+			t.Fatalf("iter %d: readH3Headers failed: %v", i, err)
+		}
+		if hdrs[":status"] != "233" || hdrs["hysteria-udp"] != "true" || hdrs["hysteria-cc-rx"] != "auto" {
+			t.Fatalf("iter %d: unexpected auth headers for maxRx=0: %+v", i, hdrs)
+		}
+		pad := hdrs["hysteria-padding"]
+		if len(pad) < hy2PaddingMinLen || len(pad) > hy2PaddingMaxLen {
+			t.Fatalf("iter %d: hysteria-padding len=%d outside [%d,%d]", i, len(pad), hy2PaddingMinLen, hy2PaddingMaxLen)
+		}
+		if len(pad) >= 127 {
+			seenLongPad = true
+		}
+		for j := 0; j < len(pad); j++ {
+			if pad[j] < 0x21 || pad[j] > 0x7e {
+				t.Fatalf("iter %d: non-printable byte 0x%02x in hysteria-padding", i, pad[j])
+			}
+		}
+	}
+	if len(seenLens) < 4 {
+		t.Fatalf("expected randomized /auth response frame lengths, only saw %d distinct lengths", len(seenLens))
+	}
+	if !seenLongPad {
+		t.Fatal("expected at least one hysteria-padding >= 127 bytes across 64 samples to exercise QPACK multi-byte length encoding")
+	}
+
+	// Non-zero maxRx must emit numeric string.
+	capped := buildHy2AuthResponseFrame(false, 6250000)
+	hdrs, err := readH3Headers(bufio.NewReader(bytes.NewReader(capped)))
+	if err != nil {
+		t.Fatalf("readH3Headers on capped auth response failed: %v", err)
+	}
+	if hdrs[":status"] != "233" || hdrs["hysteria-udp"] != "false" || hdrs["hysteria-cc-rx"] != "6250000" {
+		t.Fatalf("unexpected capped auth headers: %+v", hdrs)
+	}
+	if len(hdrs["hysteria-padding"]) < hy2PaddingMinLen {
+		t.Fatalf("expected non-empty hysteria-padding on capped auth response, got %q", hdrs["hysteria-padding"])
+	}
+}
+
+func TestHy2UDPFramesRespectSmallMaxSize(t *testing.T) {
+	addr := "203.0.113.10:443"
+	hdrLen := 8 + int(quicvarint.Len(uint64(len(addr)))) + len(addr)
+
+	// 1. maxSize <= hdrLen MUST return nil (never divide by zero or exceed maxSize).
+	for _, maxSize := range []int{0, -10, hdrLen - 1, hdrLen} {
+		if frames := encodeHy2UDPFrames(1, 2, addr, []byte("hello"), maxSize); frames != nil {
+			t.Fatalf("expected nil frames when maxSize=%d <= hdrLen=%d, got %d frames", maxSize, hdrLen, len(frames))
+		}
+	}
+
+	// 2. maxSize - hdrLen < 128 (previously bumped maxChunk to 512, producing frames far larger than maxSize!).
+	payload := bytes.Repeat([]byte("ABCD1234"), 20) // 160 bytes
+	for _, maxChunk := range []int{1, 16, 40, 127} {
+		maxSize := hdrLen + maxChunk
+		frames := encodeHy2UDPFrames(99, 77, addr, payload, maxSize)
+		if len(frames) == 0 {
+			t.Fatalf("expected valid fragments for maxSize=%d (maxChunk=%d), got nil", maxSize, maxChunk)
+		}
+		var reassembled []byte
+		for i, f := range frames {
+			if len(f) > maxSize {
+				t.Fatalf("maxSize=%d: fragment %d length %d exceeds maxSize!", maxSize, i, len(f))
+			}
+			sID, pID, fID, fCnt, gotAddr, data, ok := parseHy2UDP(f)
+			if !ok || sID != 99 || pID != 77 || int(fID) != i || int(fCnt) != len(frames) || gotAddr != addr {
+				t.Fatalf("maxSize=%d frag %d parse mismatch: ok=%v addr=%q", maxSize, i, ok, gotAddr)
+			}
+			reassembled = append(reassembled, data...)
+		}
+		if !bytes.Equal(reassembled, payload) {
+			t.Fatalf("maxSize=%d: reassembled payload mismatch", maxSize)
+		}
+	}
+
+	// 3. Payload requiring > 255 fragments at tiny maxSize must return nil cleanly.
+	huge := bytes.Repeat([]byte("Z"), 300)
+	if frames := encodeHy2UDPFrames(1, 1, addr, huge, hdrLen+1); frames != nil {
+		t.Fatalf("expected nil when >255 fragments required, got %d frames", len(frames))
+	}
+}
+
+func TestHy2StreamLimitAndMasquerade(t *testing.T) {
+	// 1. Per-session stream limit clamping + global Guard enforcement without leaking slots.
+	if got := hy2SessionStreamLimit(Limits{MaxConnsPerIP: 0}); got != 256 {
+		t.Fatalf("expected floor 256 for zero MaxConnsPerIP, got %d", got)
+	}
+	if got := hy2SessionStreamLimit(Limits{MaxConnsPerIP: 512}); got != 512 {
+		t.Fatalf("expected 512 for MaxConnsPerIP=512, got %d", got)
+	}
+	if got := hy2SessionStreamLimit(Limits{MaxConnsPerIP: 4096}); got != 1024 {
+		t.Fatalf("expected cap 1024 for MaxConnsPerIP=4096, got %d", got)
+	}
+
+	g := NewGuard(Limits{MaxConns: 3, MaxConnsPerIP: 512})
+	defer g.Close()
+	h := &hy2Handler{guard: g, lim: Limits{MaxConns: 3, MaxConnsPerIP: 512}}
+	sessSem := make(chan struct{}, 2)
+
+	// Acquire 2 slots (hits sessionSem cap=2 even though guard has 3).
+	if !h.acquireStreamSlot(sessSem) || !h.acquireStreamSlot(sessSem) {
+		t.Fatal("expected first 2 stream slots to succeed")
+	}
+	if h.acquireStreamSlot(sessSem) {
+		t.Fatal("expected 3rd stream slot to be rejected by sessionSem cap")
+	}
+	// Release 1, then saturate guard.sem from outside to verify global guard rejection does not leak sessionSem.
+	h.releaseStreamSlot(sessSem)
+	g.sem <- struct{}{}
+	g.sem <- struct{}{}
+	if h.acquireStreamSlot(sessSem) {
+		t.Fatal("expected stream slot to be rejected when global guard.sem is full")
+	}
+	if len(sessSem) != 1 {
+		t.Fatalf("sessionSem leaked slot on global guard rejection: len=%d, want 1", len(sessSem))
+	}
+	<-g.sem
+	<-g.sem
+	h.releaseStreamSlot(sessSem)
+	if len(sessSem) != 0 || len(g.sem) != 0 {
+		t.Fatalf("expected empty semaphores after release: sess=%d guard=%d", len(sessSem), len(g.sem))
+	}
+
+	// 2. Masquerade HTTP/1.1 fetch (with 256KB body bound) + clean fallback to embeddedHTML.
+	bigBody := strings.Repeat("M", maxHy2MasqueradeBody+1024)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, bigBody)
+	}))
+	defer ts.Close()
+
+	var out bytes.Buffer
+	writeH3Masquerade(context.Background(), &out, strings.TrimPrefix(ts.URL, "http://"))
+	br := bufio.NewReader(&out)
+	hdrs, err := readH3Headers(br)
+	if err != nil {
+		t.Fatalf("readH3Headers on masquerade response failed: %v", err)
+	}
+	if hdrs[":status"] != "200" || hdrs["content-type"] != "text/plain" {
+		t.Fatalf("unexpected masquerade headers: %+v", hdrs)
+	}
+	frameType, err := quicvarint.Read(br)
+	if err != nil || frameType != 0x00 {
+		t.Fatalf("expected HTTP/3 DATA frame (0x00), got type=%d err=%v", frameType, err)
+	}
+	dataLen, err := quicvarint.Read(br)
+	if err != nil || dataLen != maxHy2MasqueradeBody {
+		t.Fatalf("expected masquerade body bounded at %d bytes, got %d (err=%v)", maxHy2MasqueradeBody, dataLen, err)
+	}
+
+	// Unreachable masquerade must fall back cleanly to embeddedHTML.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	var fbOut bytes.Buffer
+	writeH3Masquerade(context.Background(), &fbOut, deadAddr)
+	if !bytes.Contains(fbOut.Bytes(), []byte("Edge Node Gateway")) {
+		t.Fatal("expected unreachable masquerade to fall back to embeddedHTML")
+	}
+}
+
+func TestUDPManagerSurvivesTransientHandlerErrorsAndExitsOnPermanent(t *testing.T) {
+	_, echoAddr := startEchoUDP(t)
+	echoHost, echoPortStr, err := net.SplitHostPort(echoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoPort, _ := strconv.Atoi(echoPortStr)
+
+	out := newOut(t)
+	udpMgr := NewUDPManager(out, 10*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	// 1. Transient handler errors (e.g. Hy2 SendDatagram temporary congestion/too-large) MUST NOT kill the session,
+	// and a subsequent successful delivery MUST reset the consecutive error counter.
+	transientErr := errors.New("temporary quic datagram congestion")
+	var callNum atomic.Int32
+	delivered := make(chan string, 4)
+
+	handler := func(_ string, _ int, resp []byte) error {
+		n := callNum.Add(1)
+		// Fail packets 1..5 transiently, succeed on 6, fail 7..11 transiently, succeed on 12.
+		if (n >= 1 && n <= 5) || (n >= 7 && n <= 11) {
+			return transientErr
+		}
+		delivered <- string(resp)
+		return nil
+	}
+
+	const key = "hy2:transient:1"
+	if err := udpMgr.SendPacket(key, echoHost, echoPort, []byte("pkt-1"), handler); err != nil {
+		t.Fatalf("initial SendPacket failed: %v", err)
+	}
+	udpMgr.mu.RLock()
+	origSess := udpMgr.sessions[key]
+	udpMgr.mu.RUnlock()
+	if origSess == nil {
+		t.Fatal("expected UDPSession to exist after first SendPacket")
+	}
+
+	for i := 2; i <= 6; i++ {
+		if err := udpMgr.SendPacket(key, echoHost, echoPort, []byte(fmt.Sprintf("pkt-%d", i)), handler); err != nil {
+			t.Fatalf("SendPacket %d failed: %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case got := <-delivered:
+		if got != "pkt-6" {
+			t.Fatalf("expected pkt-6 after 5 transient failures, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pkt-6 after transient handler errors")
+	}
+
+	for i := 7; i <= 12; i++ {
+		if err := udpMgr.SendPacket(key, echoHost, echoPort, []byte(fmt.Sprintf("pkt-%d", i)), handler); err != nil {
+			t.Fatalf("SendPacket %d failed: %v", i, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case got := <-delivered:
+		if got != "pkt-12" {
+			t.Fatalf("expected pkt-12 after second transient burst, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pkt-12 after consecutive error reset")
+	}
+
+	udpMgr.mu.RLock()
+	curSess := udpMgr.sessions[key]
+	udpMgr.mu.RUnlock()
+	if curSess != origSess {
+		t.Fatal("UDPSession was unexpectedly recreated/destroyed during transient handler errors")
+	}
+	udpMgr.RemoveSession(key)
+
+	// 2. Reaching maxConsecutiveUDPHandlerErrors (16) consecutive transient errors MUST terminate the session.
+	const burstKey = "hy2:transient:burst"
+	errTick := make(chan struct{}, maxConsecutiveUDPHandlerErrors+1)
+	burstHandler := func(_ string, _ int, _ []byte) error {
+		errTick <- struct{}{}
+		return transientErr
+	}
+	for i := 0; i < maxConsecutiveUDPHandlerErrors; i++ {
+		if err := udpMgr.SendPacket(burstKey, echoHost, echoPort, []byte("fail"), burstHandler); err != nil {
+			t.Fatalf("burst SendPacket %d failed: %v", i, err)
+		}
+		select {
+		case <-errTick:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for transient handler failure %d", i+1)
+		}
+		if i == maxConsecutiveUDPHandlerErrors-2 {
+			// After 15 consecutive transient errors, the session must STILL be alive.
+			if got := udpMgr.activeSess.Load(); got != 1 {
+				t.Fatalf("expected session still alive after %d transient errors, activeSess=%d", i+1, got)
+			}
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for udpMgr.activeSess.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := udpMgr.activeSess.Load(); got != 0 {
+		t.Fatalf("expected session to terminate after %d consecutive transient errors, activeSess=%d", maxConsecutiveUDPHandlerErrors, got)
+	}
+
+	// 3. Permanent errors MUST immediately terminate the session on the first occurrence.
+	permCases := []struct {
+		name string
+		err  error
+	}{
+		{"net.ErrClosed", fmt.Errorf("send: %w", net.ErrClosed)},
+		{"io.EOF", io.EOF},
+		{"context.Canceled", context.Canceled},
+		{"context.DeadlineExceeded", context.DeadlineExceeded},
+	}
+	for _, tc := range permCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pKey := "hy2:perm:" + tc.name
+			var calls atomic.Int32
+			if err := udpMgr.SendPacket(pKey, echoHost, echoPort, []byte("boom"), func(_ string, _ int, _ []byte) error {
+				calls.Add(1)
+				return tc.err
+			}); err != nil {
+				t.Fatalf("SendPacket failed: %v", err)
+			}
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				udpMgr.mu.RLock()
+				_, exists := udpMgr.sessions[pKey]
+				udpMgr.mu.RUnlock()
+				if !exists {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			udpMgr.mu.RLock()
+			_, stillExists := udpMgr.sessions[pKey]
+			udpMgr.mu.RUnlock()
+			if stillExists {
+				t.Fatalf("session %s did not exit on permanent error %v", pKey, tc.err)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("expected handler called once before permanent exit, got %d", calls.Load())
+			}
+		})
 	}
 }
