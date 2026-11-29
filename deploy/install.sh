@@ -15,6 +15,203 @@ PLAIN='\033[0m'
 
 GITHUB_REPO="${GITHUB_REPO:-"browndown381-pixel/mproxy"}"
 
+find_python3() {
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        echo "python3"
+    elif command -v python >/dev/null 2>&1 && python -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        echo "python"
+    fi
+}
+
+# 从配置文件动态读取 Hysteria 2 监听端口（若配置中无 Hy2 监听器则返回空字符串以跳过 NAT）
+get_hy2_port() {
+    local cfg_file="${1:-/etc/mproxy/config.json}"
+    if [[ ! -r "$cfg_file" ]]; then
+        return 0
+    fi
+    local py_bin
+    py_bin="$(find_python3)"
+    if [[ -n "$py_bin" ]]; then
+        "$py_bin" - "$cfg_file" 2>/dev/null << 'PYEOF' || true
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+for item in cfg.get("listeners") or []:
+    if not isinstance(item, dict):
+        continue
+    ltype = str(item.get("type", "")).strip().lower()
+    if ltype in ("hysteria2", "hy2"):
+        listen = str(item.get("listen", "")).strip()
+        if ":" in listen:
+            port = listen.rsplit(":", 1)[-1].strip()
+            if port.isdigit() and 1 <= int(port) <= 65535:
+                print(port)
+                sys.exit(0)
+        print("8443")
+        sys.exit(0)
+PYEOF
+        return 0
+    fi
+    if grep -qiE '"type"[[:space:]]*:[[:space:]]*"(hysteria2|hy2)"' "$cfg_file" 2>/dev/null; then
+        local port
+        port=$(awk '
+            /"type"[[:space:]]*:[[:space:]]*"(hysteria2|hy2)"/ { in_hy2 = 1; next }
+            in_hy2 && /"listen"[[:space:]]*:/ {
+                if (match($0, /:[0-9]+"/)) {
+                    p = substr($0, RSTART + 1, RLENGTH - 2)
+                    print p
+                    exit
+                }
+            }
+            in_hy2 && /\}/ { in_hy2 = 0 }
+        ' "$cfg_file" 2>/dev/null || true)
+        echo "${port:-8443}"
+    fi
+}
+
+# 清理 mproxy 的 20000:50000 UDP PREROUTING NAT 规则（可指定保留的目标端口）
+clear_port_hop_nat() {
+    local keep_port="${1:-}"
+    local tool rule port
+    for tool in iptables ip6tables; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            continue
+        fi
+        while IFS= read -r rule; do
+            port=$(printf '%s\n' "$rule" | sed -n 's/.*--to-ports[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p')
+            if [[ -z "$port" ]]; then
+                continue
+            fi
+            if [[ -n "$keep_port" && "$port" == "$keep_port" ]]; then
+                continue
+            fi
+            while "$tool" -t nat -D PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports "$port" 2>/dev/null; do
+                :
+            done
+        done < <("$tool" -t nat -S PREROUTING 2>/dev/null | grep -E -- '--dport[[:space:]]+20000:50000.*-j[[:space:]]+REDIRECT.*--to-ports' || true)
+        if [[ "$keep_port" != "8443" ]]; then
+            while "$tool" -t nat -D PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null; do
+                :
+            done
+        fi
+    done
+}
+
+# 按当前配置动态同步 Hysteria 2 UDP 端口跳跃 NAT 规则 (20000:50000 -> <hy2_port>)
+sync_port_hop_nat() {
+    local cfg_file="${1:-/etc/mproxy/config.json}"
+    local hy2_port
+    hy2_port="$(get_hy2_port "$cfg_file")"
+    if [[ -z "$hy2_port" ]]; then
+        clear_port_hop_nat ""
+        return 0
+    fi
+    clear_port_hop_nat "$hy2_port"
+    if command -v iptables >/dev/null 2>&1; then
+        iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports "$hy2_port" 2>/dev/null || \
+        iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports "$hy2_port" 2>/dev/null || true
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports "$hy2_port" 2>/dev/null || \
+        ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports "$hy2_port" 2>/dev/null || true
+    fi
+}
+
+# 从配置文件提取实际对外监听的端口/协议列表（自动跳过回环地址，仅放行真实启用端口）
+get_firewall_port_specs() {
+    local cfg_file="${1:-/etc/mproxy/config.json}"
+    local py_bin
+    py_bin="$(find_python3)"
+    if [[ -r "$cfg_file" && -n "$py_bin" ]]; then
+        local specs=""
+        specs=$("$py_bin" - "$cfg_file" 2>/dev/null << 'PYEOF' || true
+import ipaddress
+import json
+import sys
+
+def split_host_port(addr):
+    s = str(addr or "").strip()
+    if not s or ":" not in s:
+        return "", ""
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1 or end + 1 >= len(s) or s[end + 1] != ":":
+            return "", ""
+        return s[1:end].strip(), s[end + 2:].strip()
+    host, port = s.rsplit(":", 1)
+    return host.strip(), port.strip()
+
+def is_loopback_host(host):
+    h = host.strip().lower()
+    if not h or h in ("0.0.0.0", "::", "*"):
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+specs = set()
+has_hy2 = False
+for item in cfg.get("listeners") or []:
+    if not isinstance(item, dict):
+        continue
+    ltype = str(item.get("type", "")).strip().lower()
+    host, port = split_host_port(item.get("listen", ""))
+    if not port.isdigit() or not (1 <= int(port) <= 65535):
+        continue
+    if is_loopback_host(host):
+        continue
+    if ltype in ("hysteria2", "hy2"):
+        specs.add(f"{port}/udp")
+        has_hy2 = True
+    elif ltype == "shadowsocks":
+        specs.add(f"{port}/tcp")
+        if item.get("udp", True) is not False:
+            specs.add(f"{port}/udp")
+    else:
+        specs.add(f"{port}/tcp")
+
+if has_hy2:
+    specs.add("20000:50000/udp")
+
+for spec in sorted(specs):
+    print(spec)
+PYEOF
+)
+        if [[ -n "$specs" ]]; then
+            printf '%s\n' "$specs"
+            return 0
+        fi
+    fi
+    printf '%s\n' "443/tcp" "8443/tcp" "8443/udp" "2053/tcp" "20000:50000/udp"
+}
+
+# 按配置文件实际启用的监听器放行防火墙端口
+ensure_firewall_ports() {
+    local cfg_file="${1:-/etc/mproxy/config.json}"
+    local spec fw_spec
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        while IFS= read -r spec; do
+            [[ -z "$spec" ]] && continue
+            ufw allow "$spec" >/dev/null 2>&1 || true
+        done < <(get_firewall_port_specs "$cfg_file")
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        while IFS= read -r spec; do
+            [[ -z "$spec" ]] && continue
+            fw_spec="${spec/:/-}"
+            firewall-cmd --permanent --add-port="$fw_spec" >/dev/null 2>&1 || true
+        done < <(get_firewall_port_specs "$cfg_file")
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+
 # 现有配置文件无损自动升级助手 (保留全部已有监听器/端口/UUID/密码/证书路径，按需注入 AnyTLS 与 Reality-Vision)
 migrate_existing_config() {
     local cfg_file="$1"
@@ -23,12 +220,8 @@ migrate_existing_config() {
     if [[ ! -f "$cfg_file" ]]; then
         return 0
     fi
-    local py_bin=""
-    if command -v python3 >/dev/null 2>&1 && python3 -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
-        py_bin="python3"
-    elif command -v python >/dev/null 2>&1 && python -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
-        py_bin="python"
-    fi
+    local py_bin
+    py_bin="$(find_python3)"
     if [[ -z "$py_bin" ]]; then
         echo -e "${YELLOW}[提示]${PLAIN} 未检测到可用的 Python 3 环境，跳过现有配置文件特性迁移（原有配置 100% 保留）。"
         return 0
@@ -42,6 +235,7 @@ migrate_existing_config() {
 import json
 import os
 import secrets
+import socket
 import string
 import subprocess
 import sys
@@ -66,17 +260,34 @@ def to_int(val, default=0):
     except (TypeError, ValueError):
         return default
 
-# 0. 确保 limits 连接并发上限充足，防止旧版低配参数在高并发复用下提前触顶拒绝
+def is_tcp_port_available(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+# 0. 确保 sub_token 存在（保护 /sub 与 /metrics 访问安全）
+sub_token = cfg.get("sub_token")
+if not isinstance(sub_token, str) or not sub_token.strip():
+    cfg["sub_token"] = secrets.token_hex(16)
+    changed = True
+    print("[迁移] 已自动生成 32 位随机 sub_token，保护 /sub 与 /metrics 访问安全")
+
+# 0b. 仅当 limits 缺失或 <= 0 时补全默认值，绝不覆盖管理员自定义的正整数上限
 limits = cfg.get("limits")
 if not isinstance(limits, dict):
     limits = {}
     cfg["limits"] = limits
     changed = True
 
-if to_int(limits.get("max_conns"), 0) < 20000:
+if to_int(limits.get("max_conns"), 0) <= 0:
     limits["max_conns"] = 20000
     changed = True
-if to_int(limits.get("max_conns_per_ip"), 0) < 512:
+if to_int(limits.get("max_conns_per_ip"), 0) <= 0:
     limits["max_conns_per_ip"] = 512
     changed = True
 
@@ -166,71 +377,77 @@ def gen_secret(length=16):
     alphabet = string.ascii_letters + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
-# 2. 若尚未配置 anytls 且 8443/tcp 未被其他 TCP 监听器占用，则复用现有证书无损注入 AnyTLS (0.0.0.0:8443)
+# 2. 若尚未配置 anytls 且 8443/tcp 未被其他 TCP 监听器及宿主机进程占用，则复用现有证书无损注入 AnyTLS (0.0.0.0:8443)
 if not has_anytls and "8443" not in tcp_ports:
-    cert_path = existing_tls_cert or "/etc/mproxy/cert.pem"
-    key_path = existing_tls_key or "/etc/mproxy/key.pem"
-    fallback_addr = existing_fallback or "127.0.0.1:8088"
-    if extract_port(fallback_addr) in tcp_ports:
-        fallback_addr = "127.0.0.1:18088"
+    if not is_tcp_port_available(8443):
+        print("[警告] 检测到宿主机 8443/tcp 端口已被其他进程占用，跳过自动注入 AnyTLS 节点以避免启动冲突。")
+    else:
+        cert_path = existing_tls_cert or "/etc/mproxy/cert.pem"
+        key_path = existing_tls_key or "/etc/mproxy/key.pem"
+        fallback_addr = existing_fallback or "127.0.0.1:8088"
+        if extract_port(fallback_addr) in tcp_ports:
+            fallback_addr = "127.0.0.1:18088"
 
-    anytls_listener = {
-        "type": "anytls",
-        "listen": "0.0.0.0:8443",
-        "udp": True,
-        "tls": {
-            "cert": cert_path,
-            "key": key_path,
-        },
-        "password": gen_secret(16),
-        "fallback": fallback_addr,
-    }
-    listeners.append(anytls_listener)
-    tcp_ports.add("8443")
-    all_ports.add("8443")
-    changed = True
-    print("[迁移] 已在 0.0.0.0:8443 (TCP) 注入 AnyTLS 多路复用节点（自动复用证书: " + cert_path + "）")
+        anytls_listener = {
+            "type": "anytls",
+            "listen": "0.0.0.0:8443",
+            "udp": True,
+            "tls": {
+                "cert": cert_path,
+                "key": key_path,
+            },
+            "password": gen_secret(16),
+            "fallback": fallback_addr,
+        }
+        listeners.append(anytls_listener)
+        tcp_ports.add("8443")
+        all_ports.add("8443")
+        changed = True
+        print("[迁移] 已在 0.0.0.0:8443 (TCP) 注入 AnyTLS 多路复用节点（自动复用证书: " + cert_path + "）")
 
-# 3. 若尚未配置 reality 且 2053 端口空闲，则调用 mproxy-core -keygen 注入 VLESS + Reality + Vision 备用节点 (0.0.0.0:2053)
+# 3. 若尚未配置 reality 且 2053 端口空闲且未被宿主机其他进程占用，则调用 mproxy-core -keygen 注入 VLESS + Reality + Vision 备用节点 (0.0.0.0:2053)
 if not has_reality and "2053" not in all_ports:
-    proc = subprocess.run([bin_core, "-keygen"], capture_output=True, text=True, check=True)
-    priv_key = ""
-    pub_key = ""
-    short_id = ""
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 2:
-            if parts[0] == "PrivateKey:":
-                priv_key = parts[1].strip()
-            elif parts[0] == "PublicKey:":
-                pub_key = parts[1].strip()
-            elif parts[0] == "ShortID:":
-                short_id = parts[1].strip()
-    if not priv_key or not pub_key:
-        raise RuntimeError("mproxy-core -keygen did not return valid X25519 keys")
-    if not short_id:
-        short_id = secrets.token_hex(8)
+    if not is_tcp_port_available(2053):
+        print("[警告] 检测到宿主机 2053/tcp 端口已被其他进程占用，跳过自动注入 VLESS + Reality 节点以避免启动冲突。")
+    else:
+        proc = subprocess.run([bin_core, "-keygen"], capture_output=True, text=True, check=True)
+        priv_key = ""
+        pub_key = ""
+        short_id = ""
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                if parts[0] == "PrivateKey:":
+                    priv_key = parts[1].strip()
+                elif parts[0] == "PublicKey:":
+                    pub_key = parts[1].strip()
+                elif parts[0] == "ShortID:":
+                    short_id = parts[1].strip()
+        if not priv_key or not pub_key:
+            raise RuntimeError("mproxy-core -keygen did not return valid X25519 keys")
+        if not short_id:
+            short_id = secrets.token_hex(8)
 
-    vless_uuid = existing_vless_uuid or str(uuid.uuid4())
-    reality_listener = {
-        "type": "vless",
-        "listen": "0.0.0.0:2053",
-        "udp": True,
-        "flow": "xtls-rprx-vision",
-        "passwords": [vless_uuid],
-        "reality": {
-            "dest": "www.microsoft.com:443",
-            "server_names": ["www.microsoft.com", "microsoft.com"],
-            "private_key": priv_key,
-            "public_key": pub_key,
-            "short_ids": [short_id],
-        },
-    }
-    listeners.append(reality_listener)
-    tcp_ports.add("2053")
-    all_ports.add("2053")
-    changed = True
-    print("[迁移] 已在 0.0.0.0:2053 (TCP) 注入 VLESS + Reality + XTLS-Vision 免域名强抗封锁节点")
+        vless_uuid = existing_vless_uuid or str(uuid.uuid4())
+        reality_listener = {
+            "type": "vless",
+            "listen": "0.0.0.0:2053",
+            "udp": True,
+            "flow": "xtls-rprx-vision",
+            "passwords": [vless_uuid],
+            "reality": {
+                "dest": "www.microsoft.com:443",
+                "server_names": ["www.microsoft.com", "microsoft.com"],
+                "private_key": priv_key,
+                "public_key": pub_key,
+                "short_ids": [short_id],
+            },
+        }
+        listeners.append(reality_listener)
+        tcp_ports.add("2053")
+        all_ports.add("2053")
+        changed = True
+        print("[迁移] 已在 0.0.0.0:2053 (TCP) 注入 VLESS + Reality + XTLS-Vision 免域名强抗封锁节点")
 
 if not changed:
     sys.exit(2)
@@ -313,9 +530,16 @@ fi
 
 echo -e "${GREEN}[3/7]${PLAIN} 部署 mproxy 核心二进制..."
 
+mkdir -p /usr/local/bin
 INSTALLED=0
 BIN_NAME="mproxy-linux-${BIN_ARCH}"
-TMP_BIN="/tmp/${BIN_NAME}.$$"
+TMP_BIN="/usr/local/bin/.mproxy-core.tmp.$$"
+TMP_SH="/usr/local/bin/.mproxy.tmp.$$"
+TMP_SUMS="/tmp/mproxy-sha256sums.$$"
+cleanup_install_tmp() {
+    rm -f "${TMP_BIN:-}" "${TMP_SH:-}" "${TMP_SUMS:-}"
+}
+trap cleanup_install_tmp EXIT
 
 if [[ -x /usr/local/go/bin/go ]]; then
     export PATH=$PATH:/usr/local/go/bin
@@ -330,24 +554,41 @@ if [[ "${BUILD_FROM_SOURCE:-0}" == "1" ]] && command -v go >/dev/null 2>&1 && [[
     INSTALLED=1
 fi
 
-# 策略 2：默认优先从 GitHub Releases 下载预编译二进制并校验 SHA256
+# 策略 2：默认优先从 GitHub Releases 下载预编译二进制并强制校验 SHA256 (fail-closed)
 if [[ $INSTALLED -eq 0 ]]; then
     RELEASE_BASE="https://github.com/${GITHUB_REPO}/releases/latest/download"
     echo -e "${CYAN}正在从 GitHub Release (${GITHUB_REPO}) 获取预编译程序...${PLAIN}"
     if curl -fL --retry 3 -o "$TMP_BIN" "${RELEASE_BASE}/${BIN_NAME}" 2>/dev/null; then
-        if curl -fsSL -o "/tmp/sha256sums.$$" "${RELEASE_BASE}/sha256sums.txt" 2>/dev/null; then
-            EXPECTED_SUM=$(awk -v f="$BIN_NAME" '$2 == f {print $1}' "/tmp/sha256sums.$$")
-            ACTUAL_SUM=$(sha256sum "$TMP_BIN" | awk '{print $1}')
-            rm -f "/tmp/sha256sums.$$"
-            if [[ -n "$EXPECTED_SUM" && "$EXPECTED_SUM" != "$ACTUAL_SUM" ]]; then
-                echo -e "${RED}[错误]${PLAIN} Release 二进制 SHA256 校验失败！"
+        if ! curl -fsSL --retry 3 -o "$TMP_SUMS" "${RELEASE_BASE}/sha256sums.txt" 2>/dev/null; then
+            echo -e "${YELLOW}[警告]${PLAIN} 无法获取 Release sha256sums.txt，已丢弃未校验二进制并尝试备用安装方式。"
+            rm -f "$TMP_BIN" "$TMP_SUMS"
+        else
+            EXPECTED_SUM=$(tr -d '\r' < "$TMP_SUMS" | awk -v f="$BIN_NAME" '($2 == f || $2 == "*" f) {print tolower($1); exit}')
+            rm -f "$TMP_SUMS"
+            ACTUAL_SUM=""
+            if command -v sha256sum >/dev/null 2>&1; then
+                ACTUAL_SUM=$(sha256sum "$TMP_BIN" | awk '{print tolower($1)}')
+            elif command -v shasum >/dev/null 2>&1; then
+                ACTUAL_SUM=$(shasum -a 256 "$TMP_BIN" | awk '{print tolower($1)}')
+            fi
+            if [[ -z "$EXPECTED_SUM" ]]; then
+                echo -e "${YELLOW}[警告]${PLAIN} sha256sums.txt 中未包含 ${BIN_NAME} 校验项，已丢弃未校验二进制并尝试备用安装方式。"
+                rm -f "$TMP_BIN"
+            elif [[ -z "$ACTUAL_SUM" ]]; then
+                echo -e "${YELLOW}[警告]${PLAIN} 系统缺少 sha256sum/shasum 工具，已丢弃未校验二进制并尝试备用安装方式。"
+                rm -f "$TMP_BIN"
+            elif [[ "$EXPECTED_SUM" != "$ACTUAL_SUM" ]]; then
+                echo -e "${RED}[错误]${PLAIN} Release 二进制 SHA256 校验失败！(期望: ${EXPECTED_SUM}, 实际: ${ACTUAL_SUM})"
                 rm -f "$TMP_BIN"
                 exit 1
+            else
+                chmod +x "$TMP_BIN"
+                mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
+                INSTALLED=1
             fi
         fi
-        chmod +x "$TMP_BIN"
-        mv -f "$TMP_BIN" /usr/local/bin/mproxy-core
-        INSTALLED=1
+    else
+        rm -f "$TMP_BIN"
     fi
 fi
 
@@ -406,15 +647,20 @@ if [[ ! -f /usr/local/bin/mproxy-core || ! -x /usr/local/bin/mproxy-core ]]; the
     exit 1
 fi
 
-# 安装 CLI 快捷管理工具
-TMP_SH="/tmp/mproxy.sh.$$"
+# 安装 CLI 快捷管理工具（同文件系统原子替换）
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/mproxy.sh" ]]; then
     cp -f "$SCRIPT_DIR/mproxy.sh" "$TMP_SH"
     chmod +x "$TMP_SH"
     mv -f "$TMP_SH" /usr/local/bin/mproxy
 elif curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/mproxy.sh" -o "$TMP_SH" 2>/dev/null; then
-    chmod +x "$TMP_SH"
-    mv -f "$TMP_SH" /usr/local/bin/mproxy
+    if [[ -s "$TMP_SH" ]] && bash -n "$TMP_SH" >/dev/null 2>&1; then
+        chmod +x "$TMP_SH"
+        mv -f "$TMP_SH" /usr/local/bin/mproxy
+    else
+        rm -f "$TMP_SH"
+    fi
+else
+    rm -f "$TMP_SH"
 fi
 
 # 5. 生成生产环境配置与安全凭据（或对已有节点执行无损平滑升级）
@@ -555,8 +801,14 @@ else
     migrate_existing_config /etc/mproxy/config.json /usr/local/bin/mproxy-core || true
 fi
 
-# 6. 配置网络内核调优 (BBR & TCP Fast Open)
-echo -e "${GREEN}[5/7]${PLAIN} 开启 BBR 拥塞控制算法与网络内核优化..."
+# 6. 配置内核模块开机持久化与网络内核调优 (BBR & TCP Fast Open & Conntrack)
+echo -e "${GREEN}[5/7]${PLAIN} 开启 BBR 拥塞控制算法、模块持久化与网络内核优化..."
+mkdir -p /etc/modules-load.d /etc/sysctl.d
+cat > /etc/modules-load.d/mproxy.conf << 'EOF'
+# /etc/modules-load.d/mproxy.conf —— 开机自动加载内核模块，确保 systemd-sysctl 应用全部调优参数
+nf_conntrack
+tcp_bbr
+EOF
 cat > /etc/sysctl.d/99-mproxy.conf << 'EOF'
 # /etc/sysctl.d/99-mproxy.conf  —— 执行 sysctl --system 生效
 net.core.default_qdisc = fq
@@ -591,41 +843,14 @@ net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
 modprobe nf_conntrack >/dev/null 2>&1 || true
+modprobe tcp_bbr >/dev/null 2>&1 || true
 sysctl --system >/dev/null 2>&1 || true
 
-# 配置 UDP Port Hopping (针对 Hysteria 2 UDP 端口跳跃抗 QoS，同时兼容 IPv4 与 IPv6)
-if command -v iptables >/dev/null 2>&1; then
-    iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
-    iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
-fi
-if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || \
-    ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || true
-fi
+# 动态配置 UDP Port Hopping (按 /etc/mproxy/config.json 实际 Hy2 端口同步，无 Hy2 监听器时跳过)
+sync_port_hop_nat /etc/mproxy/config.json
 
-# 自动放行防火墙端口 (443, 8443 TCP/UDP, 2053 TCP, 20000-50000 UDP 等)
-if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-    ufw allow 443/tcp >/dev/null 2>&1 || true
-    ufw allow 8443/tcp >/dev/null 2>&1 || true
-    ufw allow 8443/udp >/dev/null 2>&1 || true
-    ufw allow 2053/tcp >/dev/null 2>&1 || true
-    ufw allow 20000:50000/udp >/dev/null 2>&1 || true
-    ufw allow 8080/tcp >/dev/null 2>&1 || true
-    ufw allow 9443/tcp >/dev/null 2>&1 || true
-    ufw allow 8388/tcp >/dev/null 2>&1 || true
-    ufw allow 8388/udp >/dev/null 2>&1 || true
-elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-    firewall-cmd --permanent --add-port=443/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=8443/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=8443/udp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=2053/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=20000:50000/udp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=8080/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=9443/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=8388/tcp >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port=8388/udp >/dev/null 2>&1 || true
-    firewall-cmd --reload >/dev/null 2>&1 || true
-fi
+# 按 /etc/mproxy/config.json 实际启用的对外监听端口与协议放行防火墙
+ensure_firewall_ports /etc/mproxy/config.json
 
 # 7. 配置内存软上限 (GOMEMLIMIT) 与 systemd 服务自启
 echo -e "${GREEN}[6/7]${PLAIN} 配置内存保护上限与 systemd 系统服务..."
@@ -661,8 +886,7 @@ Type=simple
 User=root
 Environment=GOMEMLIMIT=400MiB
 EnvironmentFile=-/etc/mproxy/env
-ExecStartPre=+/bin/sh -c 'command -v iptables >/dev/null 2>&1 && (iptables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null) || true'
-ExecStartPre=+/bin/sh -c 'command -v ip6tables >/dev/null 2>&1 && (ip6tables -t nat -C PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null || ip6tables -t nat -A PREROUTING -p udp --dport 20000:50000 -j REDIRECT --to-ports 8443 2>/dev/null) || true'
+ExecStartPre=+/bin/sh -c 'if [ -x /usr/local/bin/mproxy ]; then /usr/local/bin/mproxy _sync_hop /etc/mproxy/config.json; fi'
 ExecStart=/usr/local/bin/mproxy-core -c /etc/mproxy/config.json
 Restart=always
 RestartSec=3

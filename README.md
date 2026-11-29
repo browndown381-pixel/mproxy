@@ -21,7 +21,7 @@ mproxy 是一个集成了 **AnyTLS (v1/v2 0-RTT 多路复用)、VLESS + REALITY 
 
 ## 核心出站加速引擎 (Zero-Lag Outbound Engine)
 
-* **并发多源 IPv4 极速 DNS 解析**：内置内存 DNS 缓存（支持 SWR 后台无感刷新）与多上游 (`系统解析器` + `1.1.1.1:53` + `8.8.8.8:53`) 并发竞速，首个可用 IPv4 `A` 记录返回即刻放行（`<20ms`），绝不因慢速或黑洞 IPv6 `AAAA` 查询拖慢首包。
+* **本地优先 + 35ms 对冲并发 IPv4 极速 DNS 解析**：内置内存 DNS 缓存（支持 SWR 后台无感刷新），默认优先使用宿主机/云 VPC 本地解析器并在 `35ms` 内未返回时自动对冲并发 `1.1.1.1:53` 与 `8.8.8.8:53`，首个可用 IPv4 `A` 记录返回即刻放行（`<20ms`），绝不因慢速或黑洞 IPv6 `AAAA` 查询拖慢首包；如需强制指定外部上游，可在 `outbound.dns_servers` 中按需覆盖。
 * **RFC 8305 Happy Eyeballs v2 交错并行拨号**：多 IP 目标按 `150ms` (`happy_eyeballs_delay`) 阶梯并发竞速建连，首包胜出者自动晋升至缓存首位，彻底消除传统顺序拨号遇到死 IP 时的数秒卡顿。
 * **TCP 隧道 QUIC (`UDP:443`) 毫秒级快阻断**：当 `block_quic_on_tcp: true`（默认开启）时，自动拦截基于 TCP 隧道 (`VLESS` / `AnyTLS` / `Trojan` / `SOCKS5`) 的 `UDP:443` 请求并立即通知客户端关闭流，使浏览器 0ms 瞬时回退至流畅的 `TCP HTTP/2`（同时保留原生 UDP 协议 `Hysteria 2` 与 `Shadowsocks` 的完整 `HTTP/3 QUIC` 能力）。
 
@@ -56,6 +56,9 @@ sudo mproxy
 * `sudo mproxy upgrade-config`：单独对现有 `/etc/mproxy/config.json` 执行无损迁移（自动注入 AnyTLS / Reality-Vision 并放行防火墙）
 * `sudo mproxy cert <域名>`：一键申请并自动续期 Let's Encrypt ECC 权威证书（支持 60s 无感热重载）
 * `sudo mproxy status`：查看服务运行状态与 BBR 开启状态
+* `sudo mproxy stats`：查看实时活跃连接、上下行流量、拉黑/拒绝指标 (`/metrics`)、进程 RSS/CPU 占用与内核套接字汇总 (`ss -s`)
+* `sudo mproxy hop`：管理 Hysteria 2 的 UDP 端口跳跃 NAT 转发规则（自动适配配置中的实际 Hy2 端口，`20000:50000 -> <hy2_port>`，兼容 IPv4/IPv6）
+* `sudo mproxy keygen`：生成全新的 Reality X25519 密钥对 (`PrivateKey` / `PublicKey`) 与随机 `ShortID`
 * `sudo mproxy start` / `stop` / `restart`：控制服务启停
 * `sudo mproxy log`：实时查看服务端运行与访问日志
 * `sudo mproxy config`：快速编辑服务端 `/etc/mproxy/config.json` 配置文件
@@ -84,7 +87,6 @@ sudo mproxy
     "dial_timeout": "8s",
     "happy_eyeballs_delay": "150ms",
     "block_quic_on_tcp": true,
-    "dns_servers": ["1.1.1.1:53", "8.8.8.8:53"],
     "block_private": true,
     "bind": ""
   },
@@ -166,6 +168,15 @@ sudo mproxy
   ]
 }
 ```
+
+### 高级可选配置项说明
+
+以下字段均为可选项，默认省略即可启用最优出厂策略；按需写入 `/etc/mproxy/config.json` 对应区块即可生效：
+
+* `outbound.dns_servers` (`[]string`)：可选自定义上游 DNS 服务器列表（例如 `["1.1.1.1:53", "8.8.8.8:53"]`）。默认省略以启用「系统/VPC 本地解析器优先 + 35ms 对冲并发公共 DNS」策略；显式配置后将直接使用所列上游并发解析。
+* `anytls.padding_scheme` (`[]string`)：在 `anytls` 监听器下配置 `"anytls": { "padding_scheme": ["stop=8", "0=30-30", "1=100-400"] }`，可自定义 AnyTLS 动态抗指纹填充规则（省略时使用内置默认填充方案）。
+* `hy2.up_mbps` / `hy2.down_mbps` (`int`)：在 `hysteria2` 监听器的 `hy2` 区块中配置服务端允许的最大上行 / 下行带宽（单位 `Mbps`，省略或设为 `0` 表示不限制，自动与客户端协商 BBR / Brutal 速率）。
+* `reality.max_time_diff` (`string` 时长，例如 `"120s"`)：在 `reality` 区块中配置允许的最大客户端时钟偏差（默认 `"120s"`），用于 TLS ClientHello 时间戳防重放校验。
 
 ---
 

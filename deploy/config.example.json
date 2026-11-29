@@ -15,7 +15,6 @@
     "dial_timeout": "8s",
     "happy_eyeballs_delay": "150ms",
     "block_quic_on_tcp": true,
-    "dns_servers": ["1.1.1.1:53", "8.8.8.8:53"],
     "block_private": true,
     "bind": ""
   },
