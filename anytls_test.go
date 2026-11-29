@@ -11,13 +11,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -122,7 +126,7 @@ func TestAnyTLSV2MultiplexedConcurrentStreams(t *testing.T) {
 		<-runDone
 	})
 
-	// Wait until main.go listener is accepting TLS connections and verify H2 ALPN negotiation
+	// Wait until main.go listener is accepting TLS connections and verify HTTP/1.1 ALPN negotiation
 	var tlsConn *tls.Conn
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -141,8 +145,8 @@ func TestAnyTLSV2MultiplexedConcurrentStreams(t *testing.T) {
 	}
 	defer tlsConn.Close()
 
-	if gotALPN := tlsConn.ConnectionState().NegotiatedProtocol; gotALPN != "h2" {
-		t.Fatalf("expected AnyTLS outer TLS ALPN to negotiate \"h2\", got %q", gotALPN)
+	if gotALPN := tlsConn.ConnectionState().NegotiatedProtocol; gotALPN != "http/1.1" {
+		t.Fatalf("expected AnyTLS outer TLS ALPN to negotiate \"http/1.1\", got %q", gotALPN)
 	}
 
 	_ = tlsConn.SetDeadline(time.Now().Add(8 * time.Second))
@@ -298,15 +302,9 @@ func TestAnyTLSV2MultiplexedConcurrentStreams(t *testing.T) {
 				return
 			}
 
-			// Send client half-close cmdFIN and verify server echoes clean cmdFIN
+			// Send client cmdFIN; server MUST NOT echo a redundant cmdFIN back when peer initiated close
 			if err := writeAnyTLSFrame(tlsConn, &writeMu, cmdFIN, streamID, nil); err != nil {
 				errCh <- fmt.Errorf("stream %d FIN write: %w", streamID, err)
-				return
-			}
-			select {
-			case <-sr.finCh:
-			case <-time.After(3 * time.Second):
-				errCh <- fmt.Errorf("stream %d timed out waiting for server cmdFIN", streamID)
 				return
 			}
 		}(sid)
@@ -316,6 +314,14 @@ func TestAnyTLSV2MultiplexedConcurrentStreams(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+	// Verify no redundant cmdFIN was echoed on client-closed streams 1..numStreams
+	for sid := uint32(1); sid <= numStreams; sid++ {
+		select {
+		case <-streams[sid].finCh:
+			t.Fatalf("stream %d received redundant echoed cmdFIN after client-initiated cmdFIN", sid)
+		default:
+		}
 	}
 
 	// Verify Anti-TLS-in-TLS early shaping emitted cmdWaste frames alongside first small (<900B) data frames
@@ -459,11 +465,8 @@ func TestAnyTLSUoTV2ConnectAndPacket(t *testing.T) {
 		t.Fatalf("UoT v2 connect payload mismatch: got %q, want %q", resp1.data[2:], msgConnect)
 	}
 	_ = writeAnyTLSFrame(conn, nil, cmdFIN, 1, nil)
-	if f := readNonWaste(); f.cmd != cmdFIN || f.streamID != 1 {
-		t.Fatalf("expected cmdFIN for closed UoT stream 1, got %+v", f)
-	}
 
-	// 2. UoT v2 Non-Connect Packet mode (isConnect == 0) on stream 2
+	// 2. UoT v2 Non-Connect Packet mode (isConnect == 0) with non-zero Request.Destination (8.8.8.8:53) on stream 2
 	if err := writeAnyTLSFrame(conn, nil, cmdSYN, 2, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +479,12 @@ func TestAnyTLSUoTV2ConnectAndPacket(t *testing.T) {
 
 	var pktReq bytes.Buffer
 	pktReq.WriteByte(0) // isConnect = 0
-	pktReq.Write(uotDst)
+	initTargetDst, err := appendUoTAddr(nil, "8.8.8.8", 53)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pktReq.Write(initTargetDst) // Request.Destination = 8.8.8.8:53 (discarded in non-connect mode)
+	pktReq.Write(uotDst)        // Actual packet #1 destination
 	msgPacket := []byte("hello anytls uot v2 packet mode")
 	_ = binary.Write(&pktReq, binary.BigEndian, uint16(len(msgPacket)))
 	pktReq.Write(msgPacket)
@@ -533,6 +541,23 @@ func TestAnyTLSUoTV2ConnectAndPacket(t *testing.T) {
 	resp3 := readNonWaste()
 	if resp3.cmd != cmdPSH || resp3.streamID != 3 || !bytes.HasSuffix(resp3.data, msgSing) {
 		t.Fatalf("unexpected sing-box UoT response: %+v", resp3)
+	}
+
+	// 3b. Verify invalid UoT v2 isConnect flag (> 1) immediately rejects and closes stream with cmdFIN
+	if err := writeAnyTLSFrame(conn, nil, cmdSYN, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(conn, nil, cmdPSH, 5, uotV2Target); err != nil {
+		t.Fatal(err)
+	}
+	if f := readNonWaste(); f.cmd != cmdSYNACK || f.streamID != 5 {
+		t.Fatalf("expected cmdSYNACK on stream 5, got %+v", f)
+	}
+	if err := writeAnyTLSFrame(conn, nil, cmdPSH, 5, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	if f := readNonWaste(); f.cmd != cmdFIN || f.streamID != 5 {
+		t.Fatalf("expected immediate cmdFIN on invalid UoT v2 flag=2, got %+v", f)
 	}
 
 	// 4. Verify UoT v1 (sp.v1.udp-over-tcp.arpa) packet echo & UoT IPv4/IPv6/Domain address codec
@@ -907,11 +932,11 @@ func TestSubExportAnyTLSAndVision(t *testing.T) {
 		clashAnyTLS["client-fingerprint"] != "chrome" {
 		t.Fatalf("unexpected Clash.Meta AnyTLS-Node-3 fields: %+v", clashAnyTLS)
 	}
-	if clashVLESSTLS == nil || clashVLESSTLS["flow"] != "xtls-rprx-vision" || clashVLESSTLS["client-fingerprint"] != "chrome" {
-		t.Fatalf("expected flow=xtls-rprx-vision & client-fingerprint=chrome on Clash VLESS-TLS-1, got %+v", clashVLESSTLS)
+	if clashVLESSTLS == nil || clashVLESSTLS["flow"] != "xtls-rprx-vision" || clashVLESSTLS["client-fingerprint"] != "chrome" || clashVLESSTLS["packet-encoding"] != "xudp" {
+		t.Fatalf("expected flow=xtls-rprx-vision, client-fingerprint=chrome, packet-encoding=xudp on Clash VLESS-TLS-1, got %+v", clashVLESSTLS)
 	}
-	if clashVLESSReality == nil || clashVLESSReality["flow"] != "xtls-rprx-vision" {
-		t.Fatalf("expected flow=xtls-rprx-vision on Clash VLESS-Reality-2, got %+v", clashVLESSReality)
+	if clashVLESSReality == nil || clashVLESSReality["flow"] != "xtls-rprx-vision" || clashVLESSReality["packet-encoding"] != "xudp" {
+		t.Fatalf("expected flow=xtls-rprx-vision & packet-encoding=xudp on Clash VLESS-Reality-2, got %+v", clashVLESSReality)
 	}
 
 	// 3. Verify sing-box JSON fragment
@@ -1037,6 +1062,8 @@ func TestAnyTLSClientFINAbortsStreamingDownloadAndPreservesSmallHalfClose(t *tes
 	stream2SynAck := make(chan []byte, 1)
 	var stream2Data bytes.Buffer
 	var stream2Mu sync.Mutex
+	stream2Done := make(chan struct{})
+	var stream2DoneOnce sync.Once
 	stream2FIN := make(chan struct{})
 	var stream2FINOnce sync.Once
 	var maxFrameLenSeen atomic.Int32
@@ -1070,7 +1097,11 @@ func TestAnyTLSClientFINAbortsStreamingDownloadAndPreservesSmallHalfClose(t *tes
 			case f.streamID == 2 && f.cmd == cmdPSH:
 				stream2Mu.Lock()
 				stream2Data.Write(f.data)
+				ready := stream2Data.Len() >= len(wantHalfCloseResp)
 				stream2Mu.Unlock()
+				if ready {
+					stream2DoneOnce.Do(func() { close(stream2Done) })
+				}
 			case f.streamID == 2 && f.cmd == cmdFIN:
 				stream2FINOnce.Do(func() { close(stream2FIN) })
 			}
@@ -1133,9 +1164,16 @@ func TestAnyTLSClientFINAbortsStreamingDownloadAndPreservesSmallHalfClose(t *tes
 	}
 
 	select {
-	case <-stream2FIN:
+	case <-stream2Done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for stream 2 server cmdFIN after small half-close response")
+		t.Fatal("timed out waiting for stream 2 small half-close response")
+	}
+
+	// Verify server did NOT echo a redundant cmdFIN back after client already sent cmdFIN
+	select {
+	case <-stream2FIN:
+		t.Fatal("received redundant server cmdFIN after client-initiated cmdFIN on stream 2")
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	stream2Mu.Lock()
@@ -1311,8 +1349,8 @@ func TestAnyTLSStreamSlotRecyclingAndLongevityGuards(t *testing.T) {
 	dummySess := newAnyTLSSession(context.Background(), ah, pA, time.Second, 80*time.Millisecond)
 	defer dummySess.shutdown()
 	dummySt := newAnyTLSStream(dummySess, 99, false)
-	if got := dummySt.HalfCloseGrace(); got != 2*time.Second {
-		t.Fatalf("expected anytlsStream.HalfCloseGrace()==2s, got %v", got)
+	if got := dummySt.HalfCloseGrace(); got != 1*time.Second {
+		t.Fatalf("expected anytlsStream.HalfCloseGrace()==1s, got %v", got)
 	}
 
 	// Verify openStream refreshes Guard.AuthSuccess when lastTrustRefresh > 10m
@@ -1499,5 +1537,778 @@ func TestAnyTLSHeartResponseNonBlockingUnderConcurrentStreamWrites(t *testing.T)
 	case <-allDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for load streams to complete")
+	}
+}
+
+func TestAnyTLSPerStreamWriteDeadlineIsolation(t *testing.T) {
+	certFile, keyFile := selfSigned(t)
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	srvConnCh := make(chan *tls.Conn, 1)
+	go func() {
+		raw, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		tc := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{cert}})
+		if hsErr := tc.Handshake(); hsErr != nil {
+			_ = tc.Close()
+			return
+		}
+		srvConnCh <- tc
+	}()
+
+	cliTLS, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliTLS.Close()
+	_ = cliTLS.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var srvTLS *tls.Conn
+	select {
+	case srvTLS = <-srvConnCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server TLS handshake")
+	}
+	defer srvTLS.Close()
+
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+	ah, err := newAnyTLSHandler(ListenerConfig{Type: "anytls", Password: "dl-iso-pw"}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess := newAnyTLSSession(context.Background(), ah, srvTLS, 3*time.Second, 5*time.Second)
+	defer sess.shutdown()
+
+	st1 := newAnyTLSStream(sess, 1, false)
+	st2 := newAnyTLSStream(sess, 2, false)
+
+	// 1. Stream 1 expires its write deadline -> st1.Write MUST return os.ErrDeadlineExceeded
+	// WITHOUT poisoning the shared outer *tls.Conn or shutting down the session.
+	_ = st1.SetWriteDeadline(time.Now().Add(-time.Second))
+	if _, wErr := st1.Write([]byte("expired-stream-1")); !errors.Is(wErr, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded on expired st1.Write, got %v", wErr)
+	}
+
+	// 2. Also simulate a deadline expiring while waiting to acquire sess.writeMu.Lock():
+	// writeRawLocked MUST detect expiry after locking without passing expired deadline to srvTLS.
+	sess.writeMu.Lock()
+	writeResCh := make(chan error, 1)
+	go func() {
+		raw := make([]byte, anytlsFrameHeaderLen+4)
+		raw[0] = cmdPSH
+		binary.BigEndian.PutUint32(raw[1:5], 1)
+		binary.BigEndian.PutUint16(raw[5:7], 4)
+		copy(raw[7:], "late")
+		writeResCh <- sess.writeRawLocked(raw, time.Now().Add(20*time.Millisecond).UnixNano())
+	}()
+	time.Sleep(40 * time.Millisecond)
+	sess.writeMu.Unlock()
+
+	if wErr := <-writeResCh; !errors.Is(wErr, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded from writeRawLocked after lock wait, got %v", wErr)
+	}
+	if sess.isClosed() {
+		t.Fatal("expired per-stream write deadline wrongly closed multiplexed AnyTLS session")
+	}
+
+	// 3. Sibling stream 2 MUST still write cleanly over the exact same outer *tls.Conn!
+	want := []byte("sibling-stream-2-still-healthy")
+	if n, wErr := st2.Write(want); wErr != nil || n != len(want) {
+		t.Fatalf("sibling st2.Write failed after st1 deadline expiry: n=%d err=%v", n, wErr)
+	}
+
+	for {
+		f, rErr := readAnyTLSFrame(cliTLS)
+		if rErr != nil {
+			t.Fatalf("client failed reading sibling stream 2 frame over shared *tls.Conn: %v", rErr)
+		}
+		if f.cmd == cmdWaste {
+			continue
+		}
+		if f.cmd != cmdPSH || f.streamID != 2 || !bytes.Equal(f.data, want) {
+			t.Fatalf("unexpected frame on sibling stream 2: cmd=%d sid=%d data=%q", f.cmd, f.streamID, f.data)
+		}
+		break
+	}
+}
+
+func TestAnyTLSDirectConfigPaddingAndHeartRequestCoalescing(t *testing.T) {
+	lc := ListenerConfig{
+		Type: "anytls",
+		AnyTLS: &AnyTLSConfig{
+			Password:      "nested-direct-pw",
+			PaddingScheme: []string{"stop=4", "  0=30-30  ", ""},
+		},
+	}
+	if got := extractAnyTLSExtraPassword(lc); got != "nested-direct-pw" {
+		t.Fatalf("extractAnyTLSExtraPassword = %q, want nested-direct-pw", got)
+	}
+	if got := extractAnyTLSPrimaryPassword(lc); got != "nested-direct-pw" {
+		t.Fatalf("extractAnyTLSPrimaryPassword = %q, want nested-direct-pw", got)
+	}
+	scheme := extractAnyTLSPaddingScheme(lc)
+	if len(scheme) != 2 || scheme[0] != "stop=4" || scheme[1] != "0=30-30" {
+		t.Fatalf("extractAnyTLSPaddingScheme = %v, want [stop=4 0=30-30]", scheme)
+	}
+
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+	ah, err := newAnyTLSHandler(lc, out, guard, lim, nil)
+	if err != nil {
+		t.Fatalf("newAnyTLSHandler with lc.AnyTLS failed: %v", err)
+	}
+
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	sess := newAnyTLSSession(context.Background(), ah, cServer, 2*time.Second, 5*time.Second)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		defer cServer.Close()
+		sess.serve(bufio.NewReader(cServer))
+	}()
+	t.Cleanup(func() {
+		_ = cClient.Close()
+		<-serveDone
+	})
+
+	_ = cClient.SetDeadline(time.Now().Add(4 * time.Second))
+	if err := writeAnyTLSFrame(cClient, nil, cmdSettings, 0, []byte("v=2\npadding-md5=00000000000000000000000000000000\n")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readAnyTLSFrame(cClient); err != nil || f.cmd != cmdServerSettings || string(f.data) != "v=2" {
+		t.Fatalf("expected cmdServerSettings v=2, got %+v err=%v", f, err)
+	}
+	if f, err := readAnyTLSFrame(cClient); err != nil || f.cmd != cmdUpdatePaddingScheme || string(f.data) != "stop=4\n0=30-30" {
+		t.Fatalf("expected cmdUpdatePaddingScheme from direct lc.AnyTLS, got %+v err=%v", f, err)
+	}
+
+	// Hold writeMu while sending 2 pings back-to-back; verify latest pongStreamID (200) is NOT lost!
+	sess.writeMu.Lock()
+	if err := writeAnyTLSFrame(cClient, nil, cmdHeartRequest, 100, nil); err != nil {
+		sess.writeMu.Unlock()
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(cClient, nil, cmdHeartRequest, 200, nil); err != nil {
+		sess.writeMu.Unlock()
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	sess.writeMu.Unlock()
+
+	saw200 := false
+	for i := 0; i < 2; i++ {
+		f, err := readAnyTLSFrame(cClient)
+		if err != nil {
+			t.Fatalf("read cmdHeartResponse #%d failed: %v", i, err)
+		}
+		if f.cmd != cmdHeartResponse {
+			t.Fatalf("expected cmdHeartResponse, got %+v", f)
+		}
+		if f.streamID == 200 {
+			saw200 = true
+			break
+		}
+	}
+	if !saw200 {
+		t.Fatal("latest cmdHeartRequest streamID=200 was lost while earlier pong was in flight")
+	}
+}
+
+func TestRealityReplayCacheRejection(t *testing.T) {
+	// 1. Unit-test realityReplayCache TTL expiry and bounded dual-generation rotation.
+	rc := newRealityReplayCache(4, 150*time.Second)
+	t0 := time.Unix(1_700_000_000, 0)
+	var sid1, sid2 [32]byte
+	sid1[0] = 1
+	sid2[0] = 2
+
+	if rc.seenOrAdd(sid1, t0) {
+		t.Fatal("first insert must not be flagged as replay")
+	}
+	if !rc.seenOrAdd(sid1, t0.Add(149*time.Second)) {
+		t.Fatal("duplicate within TTL must be rejected as replay")
+	}
+	if rc.seenOrAdd(sid1, t0.Add(151*time.Second)) {
+		t.Fatal("entry past TTL should be allowed again")
+	}
+	// Fill past max=4 to force cur -> prev rotation; sid2 in prev must still be caught within TTL.
+	if rc.seenOrAdd(sid2, t0) {
+		t.Fatal("fresh sid2 should be accepted")
+	}
+	for i := byte(10); i < 16; i++ {
+		var k [32]byte
+		k[0] = i
+		rc.seenOrAdd(k, t0)
+	}
+	if !rc.seenOrAdd(sid2, t0.Add(10*time.Second)) {
+		t.Fatal("sid2 moved to prev generation should still be rejected within TTL")
+	}
+	if len(rc.cur) > 4 || len(rc.prev) > 4 {
+		t.Fatalf("replay cache exceeded per-gen bound 4: cur=%d prev=%d", len(rc.cur), len(rc.prev))
+	}
+
+	// 2. End-to-end REALITY server: first ClientHello succeeds; exact replay diverts to fallbackToDest!
+	echoDest := startEchoTCP(t)
+	lim := testLimits()
+	lim.HandshakeTimeout.Duration = 300 * time.Millisecond
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	priv, pub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var innerHits atomic.Int32
+	rh, err := newRealityHandler(&RealityConfig{
+		Dest:        echoDest,
+		ServerNames: []string{"www.microsoft.com"},
+		PrivateKey:  priv,
+		PublicKey:   pub,
+		ShortIDs:    []string{"0123456789abcdef"},
+	}, func(ctx context.Context, c net.Conn) {
+		innerHits.Add(1)
+		_ = c.Close()
+	}, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, rh.handle, lim)
+
+	authHello, _, _, _ := buildRealityClientHello(t, pub, "www.microsoft.com", "0123456789abcdef", time.Now(), 0)
+
+	// First attempt: authentic REALITY ServerHello (0x16, 0x03, 0x03, ..., 0x02)
+	c1, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c1.Write(authHello); err != nil {
+		c1.Close()
+		t.Fatal(err)
+	}
+	var shHdr [6]byte
+	if _, err := io.ReadFull(c1, shHdr[:]); err != nil {
+		c1.Close()
+		t.Fatalf("first valid REALITY ClientHello failed to get ServerHello: %v", err)
+	}
+	c1.Close()
+	if shHdr[0] != 0x16 || shHdr[5] != 0x02 {
+		t.Fatalf("expected TLS ServerHello (0x16..0x02) on first handshake, got %x", shHdr)
+	}
+
+	// Second attempt: exact replay of authHello MUST be rejected & transparently echoed by fallbackToDest!
+	c2, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c2.Write(authHello); err != nil {
+		t.Fatal(err)
+	}
+	echoed := make([]byte, len(authHello))
+	if _, err := io.ReadFull(c2, echoed); err != nil || !bytes.Equal(echoed, authHello) {
+		t.Fatalf("expected replayed REALITY ClientHello to divert to fallbackToDest echo, err=%v", err)
+	}
+	if innerHits.Load() != 0 {
+		t.Fatalf("replayed REALITY ClientHello wrongly reached inner handler (%d times)", innerHits.Load())
+	}
+}
+
+func TestHy2ListenerClosesUDPConnDefragCapAndMasqueradeCache(t *testing.T) {
+	// 1. hy2Listener.Close() MUST close underlying *net.UDPConn so the exact UDP port is immediately reusable.
+	certFile, keyFile := selfSigned(t)
+	probeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hy2Addr := probeUDP.LocalAddr().String()
+	_ = probeUDP.Close()
+
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(context.Background())
+
+	ln, err := StartHy2Listener(ctx, ListenerConfig{
+		Type:     "hysteria2",
+		Listen:   hy2Addr,
+		Password: "hy2-close-test",
+		TLS:      &TLSConfig{Cert: certFile, Key: keyFile},
+	}, out, guard, lim, nil, &wg)
+	if err != nil {
+		cancel()
+		t.Fatalf("StartHy2Listener failed: %v", err)
+	}
+	cancel()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("hy2Listener.Close failed: %v", err)
+	}
+	// Re-binding the exact same UDP port immediately proves zero UDP FD leak!
+	rebindAddr, err := net.ResolveUDPAddr("udp", hy2Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := net.ListenUDP("udp", rebindAddr)
+	if err != nil {
+		t.Fatalf("failed to rebind UDP port %s after hy2Listener.Close() (FD leaked!): %v", hy2Addr, err)
+	}
+	_ = rebound.Close()
+
+	// 2. hy2Defrag enforces <= 65535 reassembled payload size before bytes.Join.
+	d := newHy2Defrag()
+	now := time.Now()
+	if _, _, ok := d.feed(now, 1, 1, 0, 2, "8.8.8.8:53", []byte("hello ")); ok {
+		t.Fatal("incomplete defrag should not complete")
+	}
+	gotAddr, gotData, ok := d.feed(now, 1, 1, 1, 2, "8.8.8.8:53", []byte("world"))
+	if !ok || gotAddr != "8.8.8.8:53" || string(gotData) != "hello world" {
+		t.Fatalf("valid defrag mismatch: ok=%v addr=%q data=%q", ok, gotAddr, gotData)
+	}
+
+	// Oversized 60 * 1200B = 72000B (> 65535) fragment burst MUST be dropped cleanly without reassembly!
+	bigChunk := bytes.Repeat([]byte("A"), 1200)
+	for i := uint8(0); i < 60; i++ {
+		if _, data, done := d.feed(now, 9, 9, i, 60, "8.8.8.8:53", bigChunk); done {
+			t.Fatalf("oversized fragment burst unexpectedly reassembled %d bytes", len(data))
+		}
+	}
+
+	// 3. hy2MasqueradeClient MUST NOT follow redirects, and fetchHy2Masquerade MUST cache for 60s.
+	var targetHits atomic.Int32
+	var redirHits atomic.Int32
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			targetHits.Add(1)
+			_, _ = io.WriteString(w, "should-not-be-followed")
+			return
+		}
+		redirHits.Add(1)
+		w.Header().Set("Location", "/target")
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusFound)
+		_, _ = io.WriteString(w, "redirect-landing")
+	}))
+	defer redirSrv.Close()
+
+	for i := 0; i < 5; i++ {
+		sc, ct, body, ok := fetchHy2Masquerade(context.Background(), redirSrv.URL)
+		if !ok || sc != http.StatusFound || ct != "text/html" || string(body) != "redirect-landing" {
+			t.Fatalf("iter %d: unexpected masquerade redirect response: ok=%v sc=%d ct=%q body=%q", i, ok, sc, ct, body)
+		}
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("hy2MasqueradeClient followed redirect %d times (expected 0)", targetHits.Load())
+	}
+	if redirHits.Load() != 1 {
+		t.Fatalf("expected masquerade cache to hit origin once across 5 fetches, got %d hits", redirHits.Load())
+	}
+}
+
+func TestMainCertCheckMetricsSubTokenUDPFalseAndTrojanReality(t *testing.T) {
+	// 1. validateConfigCerts catches broken/missing cert files and accepts valid cert files.
+	certFile, keyFile := selfSigned(t)
+	if err := validateConfigCerts(&Config{
+		Listeners: []ListenerConfig{{Type: "anytls", Listen: ":8443", TLS: &TLSConfig{Cert: certFile, Key: keyFile}}},
+	}); err != nil {
+		t.Fatalf("validateConfigCerts rejected valid cert: %v", err)
+	}
+	if err := validateConfigCerts(&Config{
+		Listeners: []ListenerConfig{{Type: "anytls", Listen: ":8443", TLS: &TLSConfig{Cert: filepath.Join(t.TempDir(), "missing.pem"), Key: keyFile}}},
+	}); err == nil {
+		t.Fatal("validateConfigCerts accepted missing cert file")
+	}
+
+	// 2. /metrics MUST enforce cfg.SubToken via ?token= or X-Sub-Token.
+	cfgToken := &Config{SubToken: "audit-metrics-secret"}
+	mux := newMetricsMux(cfgToken, nil)
+
+	recNoTok := httptest.NewRecorder()
+	mux.ServeHTTP(recNoTok, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recNoTok.Code != http.StatusUnauthorized {
+		t.Fatalf("/metrics without token: got %d, want 401", recNoTok.Code)
+	}
+
+	recBadTok := httptest.NewRecorder()
+	mux.ServeHTTP(recBadTok, httptest.NewRequest(http.MethodGet, "/metrics?token=wrong", nil))
+	if recBadTok.Code != http.StatusUnauthorized {
+		t.Fatalf("/metrics with wrong token: got %d, want 401", recBadTok.Code)
+	}
+
+	recQuery := httptest.NewRecorder()
+	mux.ServeHTTP(recQuery, httptest.NewRequest(http.MethodGet, "/metrics?token=audit-metrics-secret", nil))
+	if recQuery.Code != http.StatusOK || !strings.Contains(recQuery.Body.String(), `"active"`) {
+		t.Fatalf("/metrics with ?token=: got %d body=%q", recQuery.Code, recQuery.Body.String())
+	}
+
+	reqHdr := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqHdr.Header.Set("X-Sub-Token", "audit-metrics-secret")
+	recHdr := httptest.NewRecorder()
+	mux.ServeHTTP(recHdr, reqHdr)
+	if recHdr.Code != http.StatusOK {
+		t.Fatalf("/metrics with X-Sub-Token: got %d, want 200", recHdr.Code)
+	}
+
+	muxOpen := newMetricsMux(&Config{}, nil)
+	recOpen := httptest.NewRecorder()
+	muxOpen.ServeHTTP(recOpen, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recOpen.Code != http.StatusOK {
+		t.Fatalf("/metrics with empty SubToken: got %d, want 200", recOpen.Code)
+	}
+
+	// 3. Enforce "udp": false on SOCKS5 & AnyTLS and prevent double-TLS on Trojan+Reality in main.go run().
+	echoTCP := startEchoTCP(t)
+	rPriv, rPub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disableUDP := false
+	socksAddr := freeLocalTCPAddr(t)
+	anytlsAddr := freeLocalTCPAddr(t)
+	trojanRealityAddr := freeLocalTCPAddr(t)
+	anytlsRealityAddr := freeLocalTCPAddr(t)
+
+	cfg := &Config{
+		LogLevel: "error",
+		Limits:   testLimits(),
+		Outbound: OutboundConfig{DialTimeout: Duration{3 * time.Second}},
+		Listeners: []ListenerConfig{
+			{
+				Type:   "socks5",
+				Listen: socksAddr,
+				UDP:    &disableUDP,
+			},
+			{
+				Type:     "anytls",
+				Listen:   anytlsAddr,
+				UDP:      &disableUDP,
+				Password: "udp-off-anytls",
+				TLS:      &TLSConfig{Cert: certFile, Key: keyFile},
+			},
+			{
+				Type:      "trojan",
+				Listen:    trojanRealityAddr,
+				Passwords: []string{"trojan-reality-pw"},
+				// Deliberately set BOTH TLS and Reality to prove main.go clears trojanLC.TLS (no double-TLS!)
+				TLS: &TLSConfig{Cert: certFile, Key: keyFile},
+				Reality: &RealityConfig{
+					Dest:        echoTCP,
+					ServerNames: []string{"www.microsoft.com"},
+					PrivateKey:  rPriv,
+					PublicKey:   rPub,
+					ShortIDs:    []string{"0123456789abcdef"},
+				},
+			},
+			{
+				Type:     "anytls",
+				Listen:   anytlsRealityAddr,
+				Password: "anytls-reality-h2",
+				Reality: &RealityConfig{
+					Dest:        echoTCP,
+					ServerNames: []string{"www.microsoft.com"},
+					PrivateKey:  rPriv,
+					PublicKey:   rPub,
+					ShortIDs:    []string{"0123456789abcdef"},
+				},
+			},
+		},
+	}
+	setDefaults(cfg)
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- run(runCtx, cfg)
+	}()
+	t.Cleanup(func() {
+		runCancel()
+		<-runDone
+	})
+
+	// Wait until SOCKS5 listener is ready and verify UDP ASSOCIATE is rejected when udp=false.
+	var sc net.Conn
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) {
+		c, dErr := net.DialTimeout("tcp", socksAddr, 300*time.Millisecond)
+		if dErr == nil {
+			sc = c
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sc == nil {
+		t.Fatalf("failed to connect to socks5 %s", socksAddr)
+	}
+	defer sc.Close()
+	_ = sc.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = sc.Write([]byte{5, 1, 0})
+	mRep := make([]byte, 2)
+	if _, err := io.ReadFull(sc, mRep); err != nil || mRep[1] != 0 {
+		t.Fatalf("socks5 greeting failed: %v %v", mRep, err)
+	}
+	_, _ = sc.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	uRep := make([]byte, 10)
+	if _, err := io.ReadFull(sc, uRep); err != nil {
+		t.Fatalf("socks5 udp associate reply read failed: %v", err)
+	}
+	if uRep[1] == 0 {
+		t.Fatalf("expected socks5 UDP ASSOCIATE to be rejected when udp=false, got success %v", uRep)
+	}
+
+	// Verify AnyTLS UoT is rejected when udp=false.
+	ac, err := tls.Dial("tcp", anytlsAddr, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ac.Close()
+	_ = ac.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = writeAnyTLSHandshake(ac, "udp-off-anytls", 0)
+	_ = writeAnyTLSFrame(ac, nil, cmdSettings, 0, []byte("v=2\n"))
+	_, _ = readAnyTLSFrame(ac) // cmdServerSettings
+	uotV2Target, _ := writeAddr(nil, uotMagicV2, 0)
+	_ = writeAnyTLSFrame(ac, nil, cmdSYN, 1, nil)
+	_ = writeAnyTLSFrame(ac, nil, cmdPSH, 1, uotV2Target)
+	synAck, err := readAnyTLSFrame(ac)
+	if err != nil || synAck.cmd != cmdSYNACK || !strings.Contains(string(synAck.data), "udp relay disabled") {
+		t.Fatalf("expected AnyTLS cmdSYNACK 'udp relay disabled' when udp=false, got %+v err=%v", synAck, err)
+	}
+
+	// Verify Trojan + Reality works with a SINGLE TLS handshake (no double-TLS).
+	trClient := dialRealityTLS13(t, trojanRealityAddr, rPub, "www.microsoft.com", "0123456789abcdef", 0)
+	defer trClient.Close()
+	trHash := sha256.Sum224([]byte("trojan-reality-pw"))
+	trReq := fmt.Sprintf("%x\r\n", trHash)
+	var trBuf bytes.Buffer
+	trBuf.WriteString(trReq)
+	trBuf.WriteByte(0x01) // TCP CONNECT
+	trBuf.Write(addrBytes(t, echoTCP))
+	trBuf.WriteString("\r\nhello-trojan-reality")
+	if err := trClient.WriteApp(trBuf.Bytes()); err != nil {
+		t.Fatalf("trojan+reality WriteApp failed: %v", err)
+	}
+	gotTR, err := trClient.ReadApp()
+	if err != nil || string(gotTR) != "hello-trojan-reality" {
+		t.Fatalf("trojan+reality echo failed (double-TLS?): got %q err=%v", gotTR, err)
+	}
+
+	// Verify AnyTLS + Reality works end-to-end via main.go (configured with NextProtos ["h2", "http/1.1"]).
+	arClient := dialRealityTLS13(t, anytlsRealityAddr, rPub, "www.microsoft.com", "0123456789abcdef", 0)
+	defer arClient.Close()
+	var hsBuf bytes.Buffer
+	_ = writeAnyTLSHandshake(&hsBuf, "anytls-reality-h2", 0)
+	_ = writeAnyTLSFrame(&hsBuf, nil, cmdSettings, 0, []byte("v=2\n"))
+	if err := arClient.WriteApp(hsBuf.Bytes()); err != nil {
+		t.Fatalf("anytls+reality WriteApp failed: %v", err)
+	}
+	gotAR, err := arClient.ReadApp()
+	if err != nil || len(gotAR) < anytlsFrameHeaderLen || gotAR[0] != cmdServerSettings {
+		t.Fatalf("anytls+reality failed to return cmdServerSettings: got %x err=%v", gotAR, err)
+	}
+}
+
+func TestSubExportIPv6SIP002EscapingXUDPExpiredCertAndTrojanAnyTLSModes(t *testing.T) {
+	// Generate an EXPIRED CA-signed certificate to verify isTrustedCertForHost rejects expired certs.
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now().Add(-48 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	leafPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(101),
+		Subject:      pkix.Name{CommonName: "expired.example.com"},
+		DNSNames:     []string{"expired.example.com"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-time.Minute),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	expDER, err := x509.CreateCertificate(rand.Reader, expiredTmpl, caTmpl, &leafPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expCertPath := filepath.Join(t.TempDir(), "expired.pem")
+	if err := os.WriteFile(expCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: expDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if isTrustedCertForHost(expCertPath, "expired.example.com") {
+		t.Fatal("isTrustedCertForHost must return false for expired certificate")
+	}
+
+	rPriv, rPub, err := GenerateX25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	specialPW := "p@ss:w/rd?#%"
+	escapedPW := escapeURIUserInfo(specialPW)
+	ssPW := "p+s/w=d?"
+	wantSSUserInfo := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:" + ssPW))
+
+	cfg := &Config{
+		Listeners: []ListenerConfig{
+			{
+				// VLESS with BOTH Passwords and Users: MUST pick Passwords[0]
+				Type:      "vless",
+				Listen:    "[::]:443",
+				Passwords: []string{"11111111-1111-1111-1111-111111111111"},
+				Users:     map[string]string{"z": "99999999-9999-9999-9999-999999999999"},
+				Reality: &RealityConfig{
+					Dest:        "www.microsoft.com:443",
+					ServerNames: []string{"www.microsoft.com"},
+					PrivateKey:  rPriv,
+					ShortIDs:    []string{"0123456789abcdef"},
+				},
+			},
+			{
+				// VLESS with ONLY Users: MUST deterministically sort keys and pick "alpha"
+				Type:   "vless",
+				Listen: "[::]:8444",
+				Users: map[string]string{
+					"zeta":  "22222222-2222-2222-2222-222222222222",
+					"alpha": "33333333-3333-3333-3333-333333333333",
+					"mid":   "44444444-4444-4444-4444-444444444444",
+				},
+				TLS: &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:     "anytls",
+				Listen:   "[::]:8443",
+				Password: specialPW,
+				TLS:      &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:      "anytls",
+				Listen:    "[::]:8445",
+				Password:  specialPW,
+				Transport: &TransportConfig{Type: "ws", WS: &WSConfig{Path: "/at-ws"}},
+				TLS:       &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:     "hysteria2",
+				Listen:   "[::]:8446",
+				Password: specialPW,
+				TLS:      &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:      "trojan",
+				Listen:    "[::]:8447",
+				Passwords: []string{specialPW},
+				TLS:       &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:      "trojan",
+				Listen:    "[::]:8448",
+				Passwords: []string{specialPW},
+				Reality: &RealityConfig{
+					Dest:        "www.microsoft.com:443",
+					ServerNames: []string{"www.microsoft.com"},
+					PrivateKey:  rPriv,
+					ShortIDs:    []string{"abcdef0123456789"},
+				},
+			},
+			{
+				Type:      "trojan",
+				Listen:    "[::]:8449",
+				Passwords: []string{specialPW},
+				Transport: &TransportConfig{Type: "ws", WS: &WSConfig{Path: "/tr-ws"}},
+				TLS:       &TLSConfig{Cert: expCertPath},
+			},
+			{
+				Type:     "shadowsocks",
+				Listen:   "[::]:8388",
+				Method:   "aes-256-gcm",
+				Password: ssPW,
+			},
+		},
+	}
+
+	out := GenerateClientConfigs(cfg, ExportOptions{
+		PublicHost: "2001:db8::1",
+		PublicIP:   "2001:db8::1",
+	})
+
+	// Check IPv6 bracketing, password escaping, SIP002 RawURLEncoding, sorted VLESS UUID, and Trojan/AnyTLS modes
+	for _, want := range []string{
+		"vless://11111111-1111-1111-1111-111111111111@[2001:db8::1]:443?encryption=none&flow=xtls-rprx-vision&security=reality",
+		"vless://33333333-3333-3333-3333-333333333333@[2001:db8::1]:8444?encryption=none&flow=xtls-rprx-vision&security=tls&allowInsecure=1",
+		"anytls://" + escapedPW + "@[2001:db8::1]:8443?sni=www.microsoft.com&fp=chrome&insecure=1#mproxy-AnyTLS",
+		"anytls://" + escapedPW + "@[2001:db8::1]:8445?security=tls&sni=www.microsoft.com&fp=chrome&alpn=http%2F1.1&insecure=1&type=ws&host=2001:db8::1&path=%2Fat-ws#mproxy-AnyTLS-WS",
+		"hysteria2://" + escapedPW + "@[2001:db8::1]:8446?sni=www.microsoft.com&alpn=h3&insecure=1#mproxy-Hysteria2",
+		"trojan://" + escapedPW + "@[2001:db8::1]:8447?security=tls&sni=www.microsoft.com&allowInsecure=1#mproxy-Trojan",
+		"trojan://" + escapedPW + "@[2001:db8::1]:8448?security=reality&sni=www.microsoft.com&fp=chrome&pbk=" + rPub + "&sid=abcdef0123456789&type=tcp#mproxy-Trojan-Reality",
+		"trojan://" + escapedPW + "@[2001:db8::1]:8449?security=tls&allowInsecure=1&sni=www.microsoft.com&fp=chrome&alpn=http%2F1.1&type=ws&host=2001:db8::1&path=%2Ftr-ws#mproxy-Trojan-WS",
+		"ss://" + wantSSUserInfo + "@[2001:db8::1]:8388#mproxy-Shadowsocks",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing expected URI fragment %q in output:\n%s", want, out)
+		}
+	}
+
+	// Verify misleading hardcoded header texts were removed
+	if strings.Contains(out, "已自动配置 skip-cert-verify: true") || strings.Contains(out, "已自动配置 insecure: true") {
+		t.Fatalf("misleading hardcoded skip-cert-verify/insecure header text still present:\n%s", out)
+	}
+
+	// Verify Clash.Meta JSON includes packet-encoding: xudp on VLESS-Vision and exports Trojan Reality/WS & AnyTLS WS
+	const clashHeader = "----------------- [2] Clash.Meta (Mihomo) 配置片段 -----------------"
+	const singboxHeader = "----------------- [3] sing-box 客户端配置片段 -----------------"
+	cIdx := strings.Index(out, clashHeader)
+	sIdx := strings.Index(out, singboxHeader)
+	clashSec := out[cIdx+len(clashHeader) : sIdx]
+	cJSON := clashSec[strings.Index(clashSec, "{") : strings.LastIndex(clashSec, "}")+1]
+	var clashParsed struct {
+		Proxies []map[string]any `json:"proxies"`
+	}
+	if err := json.Unmarshal([]byte(cJSON), &clashParsed); err != nil {
+		t.Fatalf("unmarshal Clash JSON failed: %v", err)
+	}
+	seen := make(map[string]map[string]any)
+	for _, p := range clashParsed.Proxies {
+		name, _ := p["name"].(string)
+		seen[name] = p
+	}
+	if seen["VLESS-Reality-1"]["packet-encoding"] != "xudp" || seen["VLESS-TLS-2"]["packet-encoding"] != "xudp" {
+		t.Fatalf("expected packet-encoding=xudp on Clash VLESS-Vision nodes: %+v %+v", seen["VLESS-Reality-1"], seen["VLESS-TLS-2"])
+	}
+	if seen["AnyTLS-WS-4"] == nil || seen["AnyTLS-WS-4"]["network"] != "ws" {
+		t.Fatalf("expected AnyTLS-WS-4 in Clash proxies: %+v", seen["AnyTLS-WS-4"])
+	}
+	if seen["Trojan-Reality-7"] == nil || seen["Trojan-Reality-7"]["reality-opts"] == nil {
+		t.Fatalf("expected Trojan-Reality-7 in Clash proxies: %+v", seen["Trojan-Reality-7"])
+	}
+	if seen["Trojan-WS-8"] == nil || seen["Trojan-WS-8"]["network"] != "ws" {
+		t.Fatalf("expected Trojan-WS-8 in Clash proxies: %+v", seen["Trojan-WS-8"])
 	}
 }

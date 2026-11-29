@@ -81,8 +81,40 @@ func newHy2Handler(lc ListenerConfig, out *Outbound, g *Guard, lim Limits, udpMg
 	}
 }
 
+// hy2Listener 包装 *quic.Listener 与底层 *net.UDPConn，确保 Close 同时释放 QUIC 监听与 UDP 套接字 FD
+type hy2Listener struct {
+	ln        *quic.Listener
+	uConn     *net.UDPConn
+	closeOnce sync.Once
+}
+
+func (l *hy2Listener) Close() error {
+	var err error
+	l.closeOnce.Do(func() {
+		if l.ln != nil {
+			err = l.ln.Close()
+		}
+		if l.uConn != nil {
+			if err2 := l.uConn.Close(); err2 != nil && !errors.Is(err2, net.ErrClosed) && err == nil {
+				err = err2
+			}
+		}
+	})
+	return err
+}
+
+func (l *hy2Listener) Addr() net.Addr {
+	if l.ln != nil {
+		return l.ln.Addr()
+	}
+	if l.uConn != nil {
+		return l.uConn.LocalAddr()
+	}
+	return nil
+}
+
 // StartHy2Listener 启动 Hysteria 2 服务端监听
-func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *Guard, lim Limits, udpMgr *UDPManager, wg *sync.WaitGroup) (*quic.Listener, error) {
+func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *Guard, lim Limits, udpMgr *UDPManager, wg *sync.WaitGroup) (*hy2Listener, error) {
 	cl, err := newCertLoader(lc.TLS.Cert, lc.TLS.Key)
 	if err != nil {
 		return nil, fmt.Errorf("hy2 cert load: %w", err)
@@ -101,12 +133,12 @@ func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *
 
 	// 关键优化：
 	// 1. DisablePathMTUDiscovery: true 彻底杜绝 PPPoE / TUN / 跨网运营商丢弃 1452B 大包探测帧引发的拥塞窗口雪崩
-	// 2. OOM-safe 高吞吐接收窗口与 1024 并发流上限，兼顾多标签页并发与低内存 VPS 防 OOM
+	// 2. OOM-safe 高吞吐接收窗口与 1024 并发双向流上限，单向控制流限制为 16 防止单向流放大攻击
 	quicCfg := &quic.Config{
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
-		MaxIncomingUniStreams:          1024,
+		MaxIncomingUniStreams:          16,
 		MaxIdleTimeout:                 lim.IdleTimeout.Duration,
 		KeepAlivePeriod:                15 * time.Second,
 		InitialStreamReceiveWindow:     2 * 1024 * 1024,
@@ -191,7 +223,7 @@ func StartHy2Listener(ctx context.Context, lc ListenerConfig, out *Outbound, g *
 		}
 	}()
 
-	return ln, nil
+	return &hy2Listener{ln: ln, uConn: uConn}, nil
 }
 
 // netIPToAddr 将 net.IP 转换为 netip.Addr
@@ -235,32 +267,18 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	sessCtx, cancelSess := context.WithCancel(ctx)
 	defer cancelSess()
 
-	// 0. 发送 HTTP/3 Control Stream 与 SETTINGS 帧 (RFC 9114 规范要求，Dynamic Table = 0)
-	go func() {
-		if uni, err := sess.OpenUniStream(); err == nil {
-			_, _ = uni.Write([]byte{0x00, 0x04, 0x00})
-		}
-	}()
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
 
-	// 0.1 后台消费客户端单向流 (Client Control Stream / QPACK Streams)
-	go func() {
-		for {
-			uni, err := sess.AcceptUniStream(sessCtx)
-			if err != nil {
-				return
-			}
-			go func(r io.Reader) {
-				_, _ = io.Copy(io.Discard, r)
-			}(uni)
-		}
-	}()
-
-	// 1. 等待首条双向流完成 HTTP/3 POST /auth 握手
+	// 1. 先等待首条双向流完成 HTTP/3 POST /auth 握手与拥塞控制安装，再发送控制流 SETTINGS 与消费单向流，
+	// 消除 SetCongestionControl 与并发发包之间的竞态
 	authStream, err := sess.AcceptStream(sessCtx)
 	if err != nil {
 		return
 	}
-	_ = authStream.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
+	_ = authStream.SetDeadline(time.Now().Add(hsTimeout))
 
 	authBR := acquireReader(authStream)
 	hdrs, h3Err := readH3Headers(authBR)
@@ -270,10 +288,6 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 		authStream.CancelRead(0)
 		return
 	}
-
-	go func() {
-		_, _ = io.Copy(io.Discard, authStream)
-	}()
 
 	authenticated := false
 	gotAuth, hasAuth := hdrs["hysteria-auth"]
@@ -290,6 +304,7 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 		if hasAuth && h.guard != nil {
 			h.guard.Fail(clientIP)
 		}
+		authStream.CancelRead(0)
 		writeH3Masquerade(sessCtx, authStream, h.masquerade)
 		_ = authStream.Close()
 		return
@@ -300,7 +315,6 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	if h.guard != nil {
 		h.guard.AuthSuccess(clientIP)
 	}
-	_ = authStream.SetDeadline(time.Time{})
 
 	// 注入官方 Hysteria 2 拥塞控制引擎：仅当服务端显式配置 down_mbps > 0 且客户端指定接收带宽 > 0 时启用 Brutal，默认配置下始终使用 BBR 防止客户端单方面打爆网卡
 	clientRx, _ := strconv.ParseUint(hdrs["hysteria-cc-rx"], 10, 64)
@@ -310,15 +324,48 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 		hy2cc.UseBBR(sess)
 	}
 
+	// 认证与拥塞控制初始化完成后再发送 HTTP/3 Control Stream SETTINGS (RFC 9114, Dynamic Table = 0)
+	go func() {
+		if uni, err := sess.OpenUniStream(); err == nil {
+			_, _ = uni.Write([]byte{0x00, 0x04, 0x00})
+		}
+	}()
+
+	// 有界消费客户端单向流 (Client Control Stream / QPACK Streams)，最多 64KiB + 10s 读超时
+	go func() {
+		for {
+			uni, err := sess.AcceptUniStream(sessCtx)
+			if err != nil {
+				return
+			}
+			go func(r quic.ReceiveStream) {
+				_ = r.SetReadDeadline(time.Now().Add(hy2UniDiscardTimeout))
+				_, _ = io.Copy(io.Discard, io.LimitReader(r, hy2MaxDiscardBytes))
+				r.CancelRead(0)
+			}(uni)
+		}
+	}()
+
+	// 有界丢弃 authStream 头部之后可能残留的请求体，防止慢速/超大请求体泄漏协程或带宽
+	_ = authStream.SetReadDeadline(time.Now().Add(hy2UniDiscardTimeout))
+	go func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(authStream, hy2MaxDiscardBytes))
+		authStream.CancelRead(0)
+	}()
+
+	_ = authStream.SetWriteDeadline(time.Now().Add(hsTimeout))
 	respFrame := buildHy2AuthResponseFrame(h.udpMgr != nil, h.maxRx)
 	if _, err := authStream.Write(respFrame); err != nil {
 		_ = authStream.Close()
 		return
 	}
+	_ = authStream.SetWriteDeadline(time.Time{})
 	_ = authStream.Close()
 
 	// 2. 启动符合官方 Hysteria 2 规范的 QUIC Datagram UDP 中继（含分片与重组）
-	go h.handleDatagrams(sessCtx, sess)
+	if h.udpMgr != nil {
+		go h.handleDatagrams(sessCtx, sess)
+	}
 
 	// 3. 循环接收客户端的 TCP 代理请求流 (0x401)，并按单会话与全局 Guard 并发预算限流
 	streamSem := make(chan struct{}, hy2SessionStreamLimit(h.lim))
@@ -399,13 +446,33 @@ func selectHy2BrutalTx(maxTx, clientRx uint64) uint64 {
 }
 
 const (
-	hy2PaddingMinLen     = 64
-	hy2PaddingMaxLen     = 256
-	maxHy2MasqueradeBody = 256 * 1024
+	hy2PaddingMinLen          = 64
+	hy2PaddingMaxLen          = 256
+	maxHy2MasqueradeBody      = 256 * 1024
+	hy2MasqueradeCacheTTL     = 60 * time.Second
+	maxHy2MasqueradeCacheSize = 64
+	hy2MaxDiscardBytes        = 64 * 1024
+	hy2UniDiscardTimeout      = 10 * time.Second
+	hy2MaxUDPDatagramSize     = 65535
+)
+
+type hy2MasqueradeCacheEntry struct {
+	statusCode  int
+	contentType string
+	body        []byte
+	expiresAt   time.Time
+}
+
+var (
+	hy2MasqueradeCacheMu sync.Mutex
+	hy2MasqueradeCache   = make(map[string]hy2MasqueradeCacheEntry)
 )
 
 var hy2MasqueradeClient = &http.Client{
 	Timeout: 2 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout: 1500 * time.Millisecond,
@@ -497,6 +564,15 @@ func fetchHy2Masquerade(ctx context.Context, masquerade string) (statusCode int,
 	if targetURL == "" {
 		return 0, "", nil, false
 	}
+
+	now := time.Now()
+	hy2MasqueradeCacheMu.Lock()
+	if entry, exists := hy2MasqueradeCache[targetURL]; exists && now.Before(entry.expiresAt) {
+		hy2MasqueradeCacheMu.Unlock()
+		return entry.statusCode, entry.contentType, entry.body, true
+	}
+	hy2MasqueradeCacheMu.Unlock()
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -521,6 +597,27 @@ func fetchHy2Masquerade(ctx context.Context, masquerade string) (statusCode int,
 	if ct == "" {
 		ct = "text/html; charset=utf-8"
 	}
+
+	hy2MasqueradeCacheMu.Lock()
+	if len(hy2MasqueradeCache) >= maxHy2MasqueradeCacheSize {
+		expireNow := time.Now()
+		for k, v := range hy2MasqueradeCache {
+			if !expireNow.Before(v.expiresAt) {
+				delete(hy2MasqueradeCache, k)
+			}
+		}
+		if len(hy2MasqueradeCache) >= maxHy2MasqueradeCacheSize {
+			clear(hy2MasqueradeCache)
+		}
+	}
+	hy2MasqueradeCache[targetURL] = hy2MasqueradeCacheEntry{
+		statusCode:  resp.StatusCode,
+		contentType: ct,
+		body:        data,
+		expiresAt:   time.Now().Add(hy2MasqueradeCacheTTL),
+	}
+	hy2MasqueradeCacheMu.Unlock()
+
 	return resp.StatusCode, ct, data, true
 }
 
@@ -655,7 +752,59 @@ type hy2DefragItem struct {
 	addr     string
 	chunks   [][]byte
 	received int
+	totalLen int
 	created  time.Time
+}
+
+type hy2Defrag struct {
+	items map[hy2DefragKey]*hy2DefragItem
+}
+
+func newHy2Defrag() *hy2Defrag {
+	return &hy2Defrag{items: make(map[hy2DefragKey]*hy2DefragItem)}
+}
+
+// feed 接收分片并在所有分片齐备且重组总长 <= 65535 时返回完整数据报；超限分片直接丢弃不分配大内存
+func (d *hy2Defrag) feed(now time.Time, sessID uint32, pktID uint16, fragID, fragCount uint8, addrStr string, payload []byte) (string, []byte, bool) {
+	if len(d.items) > 64 {
+		for k, v := range d.items {
+			if now.Sub(v.created) > 5*time.Second {
+				delete(d.items, k)
+			}
+		}
+		if len(d.items) > 128 {
+			clear(d.items)
+		}
+	}
+	dk := hy2DefragKey{sessID: sessID, pktID: pktID}
+	item, exists := d.items[dk]
+	if !exists || len(item.chunks) != int(fragCount) {
+		item = &hy2DefragItem{
+			addr:    addrStr,
+			chunks:  make([][]byte, fragCount),
+			created: now,
+		}
+		d.items[dk] = item
+	}
+	if item.chunks[fragID] == nil {
+		if item.totalLen+len(payload) > hy2MaxUDPDatagramSize {
+			delete(d.items, dk)
+			return "", nil, false
+		}
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		item.chunks[fragID] = cp
+		item.received++
+		item.totalLen += len(payload)
+	}
+	if item.received < int(fragCount) {
+		return "", nil, false
+	}
+	delete(d.items, dk)
+	if item.totalLen > hy2MaxUDPDatagramSize {
+		return "", nil, false
+	}
+	return item.addr, bytes.Join(item.chunks, nil), true
 }
 
 func parseHy2UDP(msg []byte) (sessID uint32, pktID uint16, fragID, fragCount uint8, addr string, data []byte, ok bool) {
@@ -738,7 +887,7 @@ func (h *hy2Handler) handleDatagrams(ctx context.Context, sess quic.Connection) 
 	var maxDgramSize atomic.Int32
 	maxDgramSize.Store(1120)
 
-	defrag := make(map[hy2DefragKey]*hy2DefragItem)
+	defrag := newHy2Defrag()
 
 	sendToClient := func(sID uint32, respHost string, respPort int, respPayload []byte) error {
 		pID := uint16(pktSeq.Add(1))
@@ -780,39 +929,13 @@ func (h *hy2Handler) handleDatagrams(ctx context.Context, sess quic.Connection) 
 		}
 
 		if fragCount > 1 {
-			now := time.Now()
-			if len(defrag) > 64 {
-				for k, v := range defrag {
-					if now.Sub(v.created) > 5*time.Second {
-						delete(defrag, k)
-					}
-				}
-				if len(defrag) > 128 {
-					clear(defrag)
-				}
-			}
-			dk := hy2DefragKey{sessID: sessID, pktID: pktID}
-			item, exists := defrag[dk]
-			if !exists || len(item.chunks) != int(fragCount) {
-				item = &hy2DefragItem{
-					addr:    addrStr,
-					chunks:  make([][]byte, fragCount),
-					created: now,
-				}
-				defrag[dk] = item
-			}
-			if item.chunks[fragID] == nil {
-				cp := make([]byte, len(payload))
-				copy(cp, payload)
-				item.chunks[fragID] = cp
-				item.received++
-			}
-			if item.received < int(fragCount) {
+			var complete bool
+			addrStr, payload, complete = defrag.feed(time.Now(), sessID, pktID, fragID, fragCount, addrStr, payload)
+			if !complete {
 				continue
 			}
-			payload = bytes.Join(item.chunks, nil)
-			addrStr = item.addr
-			delete(defrag, dk)
+		} else if len(payload) > hy2MaxUDPDatagramSize {
+			continue
 		}
 
 		host, pStr, err := net.SplitHostPort(addrStr)

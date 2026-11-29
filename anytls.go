@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,43 +64,22 @@ var anytlsWriteBufPool = sync.Pool{
 	},
 }
 
-// extractAnyTLSExtraPassword reads lc.AnyTLS.Password via reflect if AnyTLSConfig is present on ListenerConfig.
+// extractAnyTLSExtraPassword reads lc.AnyTLS.Password directly when AnyTLSConfig is configured.
 func extractAnyTLSExtraPassword(lc ListenerConfig) string {
-	v := reflect.ValueOf(lc).FieldByName("AnyTLS")
-	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+	if lc.AnyTLS == nil {
 		return ""
 	}
-	elem := v.Elem()
-	if elem.Kind() != reflect.Struct {
-		return ""
-	}
-	pwField := elem.FieldByName("Password")
-	if pwField.IsValid() && pwField.Kind() == reflect.String {
-		return pwField.String()
-	}
-	return ""
+	return lc.AnyTLS.Password
 }
 
-// extractAnyTLSPaddingScheme reads lc.AnyTLS.PaddingScheme via reflect if AnyTLSConfig is present on ListenerConfig.
+// extractAnyTLSPaddingScheme reads lc.AnyTLS.PaddingScheme directly when AnyTLSConfig is configured.
 func extractAnyTLSPaddingScheme(lc ListenerConfig) []string {
-	v := reflect.ValueOf(lc).FieldByName("AnyTLS")
-	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+	if lc.AnyTLS == nil || len(lc.AnyTLS.PaddingScheme) == 0 {
 		return nil
 	}
-	elem := v.Elem()
-	if elem.Kind() != reflect.Struct {
-		return nil
-	}
-	psField := elem.FieldByName("PaddingScheme")
-	if !psField.IsValid() || psField.Kind() != reflect.Slice || psField.Type().Elem().Kind() != reflect.String {
-		return nil
-	}
-	if psField.Len() == 0 {
-		return nil
-	}
-	out := make([]string, 0, psField.Len())
-	for i := 0; i < psField.Len(); i++ {
-		if line := strings.TrimSpace(psField.Index(i).String()); line != "" {
+	out := make([]string, 0, len(lc.AnyTLS.PaddingScheme))
+	for _, raw := range lc.AnyTLS.PaddingScheme {
+		if line := strings.TrimSpace(raw); line != "" {
 			out = append(out, line)
 		}
 	}
@@ -353,6 +331,8 @@ type anytlsSession struct {
 	peerVersion      atomic.Int32
 	earlyDataOut     atomic.Int32
 	pongPending      atomic.Bool
+	pongMore         atomic.Bool
+	pongStreamID     atomic.Uint32
 
 	writeMu sync.Mutex
 
@@ -542,13 +522,28 @@ func (s *anytlsSession) serve(br *bufio.Reader) {
 					return
 				}
 			}
+			s.pongStreamID.Store(streamID)
+			s.pongMore.Store(true)
 			if s.pongPending.CompareAndSwap(false, true) {
-				sid := streamID
 				s.streamWg.Add(1)
 				go func() {
 					defer s.streamWg.Done()
-					defer s.pongPending.Store(false)
-					_ = s.writeControlFrame(cmdHeartResponse, sid, nil)
+					for {
+						s.pongMore.Store(false)
+						sid := s.pongStreamID.Load()
+						if err := s.writeControlFrame(cmdHeartResponse, sid, nil); err != nil {
+							s.pongPending.Store(false)
+							return
+						}
+						if s.pongMore.Load() {
+							continue
+						}
+						s.pongPending.Store(false)
+						if s.pongMore.Load() && s.pongPending.CompareAndSwap(false, true) {
+							continue
+						}
+						return
+					}
 				}()
 			}
 
@@ -751,16 +746,15 @@ func (s *anytlsSession) writeRawLocked(raw []byte, streamDeadlineNano int64) err
 	}
 
 	now := time.Now()
-	dl := now.Add(s.idleTimeout)
-	if s.idleTimeout <= 0 {
-		dl = now.Add(5 * time.Minute)
+	if streamDeadlineNano > 0 && now.UnixNano() >= streamDeadlineNano {
+		return os.ErrDeadlineExceeded
 	}
-	if streamDeadlineNano > 0 {
-		sdl := time.Unix(0, streamDeadlineNano)
-		if sdl.Before(dl) {
-			dl = sdl
-		}
+
+	writeTimeout := 30 * time.Second
+	if s.idleTimeout > 0 && s.idleTimeout < writeTimeout {
+		writeTimeout = s.idleTimeout
 	}
+	dl := now.Add(writeTimeout)
 
 	_ = s.conn.SetWriteDeadline(dl)
 	written := 0
@@ -916,20 +910,31 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 	clientKey := fmt.Sprintf("anytls:%d:%d", s.seq, st.id)
 	defer s.h.udpMgr.RemoveSession(clientKey)
 
-	isConnect := byte(0)
+	var (
+		isConnect byte
+		initHost  string
+		initPort  int
+	)
 	if isV2 {
+		_ = st.SetReadDeadline(time.Now().Add(s.hsTimeout))
 		var flag [1]byte
 		if _, err := io.ReadFull(st, flag[:]); err != nil {
 			return
 		}
+		if flag[0] > 1 {
+			return
+		}
 		isConnect = flag[0]
-	}
-
-	if isV2 && isConnect == 1 {
-		tHost, tPort, err := readUoTAddr(st)
+		var err error
+		initHost, initPort, err = readUoTAddr(st)
 		if err != nil {
 			return
 		}
+		_ = st.SetReadDeadline(time.Time{})
+	}
+
+	if isV2 && isConnect == 1 {
+		tHost, tPort := initHost, initPort
 
 		respCb := func(_ string, _ int, respPayload []byte) error {
 			if len(respPayload) > anytlsMaxPayloadLen {
@@ -964,7 +969,7 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		}
 	}
 
-	// Non-connect packet mode (v2 isConnect==0 or v1)
+	// Non-connect packet mode (v2 isConnect==0 after discarding Request.Destination, or v1)
 	respCb := func(respHost string, respPort int, respPayload []byte) error {
 		if len(respPayload) > anytlsMaxPayloadLen {
 			return nil
@@ -983,20 +988,12 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		return werr
 	}
 
-	firstPacket := isV2
 	var lenBuf [2]byte
 	for {
 		_ = st.SetReadDeadline(time.Now().Add(s.idleTimeout))
 		tHost, tPort, err := readUoTAddr(st)
 		if err != nil {
 			return
-		}
-		// Compatibility with sing/common/uot Request{IsConnect: false, Destination: 0.0.0.0:0} header prefix
-		if firstPacket {
-			firstPacket = false
-			if tPort == 0 && (tHost == "0.0.0.0" || tHost == "::") {
-				continue
-			}
 		}
 		if _, err := io.ReadFull(st, lenBuf[:]); err != nil {
 			return
@@ -1068,7 +1065,7 @@ func (st *anytlsStream) LastActiveNano() int64 {
 }
 
 func (st *anytlsStream) HalfCloseGrace() time.Duration {
-	return 2 * time.Second
+	return 1 * time.Second
 }
 
 func (st *anytlsStream) touch() {
@@ -1285,6 +1282,7 @@ func (st *anytlsStream) Write(p []byte) (int, error) {
 				return total, net.ErrClosed
 			}
 		}
+		dl = st.writeDeadline.Load()
 		if dl != 0 && time.Now().UnixNano() >= dl {
 			return total, os.ErrDeadlineExceeded
 		}
@@ -1299,7 +1297,7 @@ func (st *anytlsStream) Write(p []byte) (int, error) {
 }
 
 func (st *anytlsStream) CloseWrite() error {
-	if st.finSent.CompareAndSwap(false, true) && !st.sess.isClosed() {
+	if st.finSent.CompareAndSwap(false, true) && !st.sess.isClosed() && st.remoteFINNano.Load() == 0 {
 		_ = st.sess.writeControlFrame(cmdFIN, st.id, nil)
 	}
 	if st.remoteFINNano.Load() != 0 {
@@ -1337,7 +1335,7 @@ func (st *anytlsStream) Close() error {
 
 	st.releaseSlots()
 
-	if st.finSent.CompareAndSwap(false, true) && !st.sess.isClosed() {
+	if st.finSent.CompareAndSwap(false, true) && !st.sess.isClosed() && st.remoteFINNano.Load() == 0 {
 		_ = st.sess.writeControlFrame(cmdFIN, st.id, nil)
 	}
 	return nil

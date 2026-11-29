@@ -12,12 +12,79 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/apernet/quic-go"
 )
+
+func validateConfigCerts(cfg *Config) error {
+	if cfg == nil {
+		return nil
+	}
+	for i, lc := range cfg.Listeners {
+		if lc.TLS != nil && lc.TLS.Cert != "" && lc.TLS.Key != "" {
+			if _, err := tls.LoadX509KeyPair(lc.TLS.Cert, lc.TLS.Key); err != nil {
+				return fmt.Errorf("listeners[%d] (%s %s) tls cert/key: %w", i, lc.Type, lc.Listen, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkSubToken(r *http.Request, expected string) bool {
+	if expected == "" {
+		return true
+	}
+	token := r.URL.Query().Get("token")
+	if token == "" {
+		token = r.Header.Get("X-Sub-Token")
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+}
+
+func newMetricsMux(cfg *Config, udpMgr *UDPManager) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSubToken(r, cfg.SubToken) {
+			http.Error(w, "Unauthorized: invalid sub token", http.StatusUnauthorized)
+			return
+		}
+		var udpSessions int64
+		if udpMgr != nil {
+			udpSessions = udpMgr.activeSess.Load()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int64{
+			"active":       stats.Active.Load(),
+			"total":        stats.Total.Load(),
+			"auth_fail":    stats.AuthFail.Load(),
+			"banned_drops": stats.Banned.Load(),
+			"rejected":     stats.Rejected.Load(),
+			"bytes_up":     stats.BytesUp.Load(),
+			"bytes_down":   stats.BytesDown.Load(),
+			"udp_sessions": udpSessions,
+		})
+	})
+	mux.HandleFunc("/sub", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSubToken(r, cfg.SubToken) {
+			http.Error(w, "Unauthorized: invalid sub token", http.StatusUnauthorized)
+			return
+		}
+		pubHost := r.URL.Query().Get("host")
+		if pubHost == "" {
+			pubHost = r.Host
+			if h, _, err := net.SplitHostPort(pubHost); err == nil {
+				pubHost = h
+			} else {
+				pubHost = strings.Trim(pubHost, "[]")
+			}
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(GenerateClientConfigs(cfg, ExportOptions{PublicHost: pubHost, PublicIP: r.URL.Query().Get("ip")})))
+	})
+	return mux
+}
 
 func main() {
 	cfgPath := flag.String("c", "config.json", "config file path")
@@ -45,6 +112,10 @@ func main() {
 		os.Exit(1)
 	}
 	if *check {
+		if err := validateConfigCerts(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "config error:", err)
+			os.Exit(1)
+		}
 		fmt.Println("config ok")
 		return
 	}
@@ -120,7 +191,7 @@ func run(ctx context.Context, cfg *Config) error {
 	var wg sync.WaitGroup
 	var servers []*Server
 	var udpListeners []*net.UDPConn
-	var quicListeners []*quic.Listener
+	var quicListeners []*hy2Listener
 
 	closeListeners := func() {
 		for _, s := range servers {
@@ -161,9 +232,14 @@ func run(ctx context.Context, cfg *Config) error {
 	}
 
 	for _, lc := range cfg.Listeners {
+		var listenerUDPMgr *UDPManager
+		if lc.IsUDP() {
+			listenerUDPMgr = udpMgr
+		}
+
 		// Hysteria 2 基于 QUIC/UDP，独立处理监听器初始化
 		if lc.Type == "hysteria2" || lc.Type == "hy2" {
-			hy2Ln, err := StartHy2Listener(ctx, lc, out, guard, cfg.Limits, udpMgr, &wg)
+			hy2Ln, err := StartHy2Listener(ctx, lc, out, guard, cfg.Limits, listenerUDPMgr, &wg)
 			if err != nil {
 				return fmt.Errorf("hy2 %s: %w", lc.Listen, err)
 			}
@@ -174,13 +250,13 @@ func run(ctx context.Context, cfg *Config) error {
 		var coreHandler Handler
 		switch lc.Type {
 		case "socks5":
-			coreHandler = (&socks5Handler{users: lc.Users, out: out, guard: guard, lim: cfg.Limits, udpMgr: udpMgr}).handle
+			coreHandler = (&socks5Handler{users: lc.Users, out: out, guard: guard, lim: cfg.Limits, udpMgr: listenerUDPMgr}).handle
 
 		case "http":
 			coreHandler = (&httpHandler{users: lc.Users, out: out, guard: guard, lim: cfg.Limits}).handle
 
 		case "shadowsocks":
-			sh := newSSHandler(lc, out, guard, cfg.Limits, udpMgr)
+			sh := newSSHandler(lc, out, guard, cfg.Limits, listenerUDPMgr)
 			coreHandler = sh.handle
 			if lc.IsUDP() {
 				uAddr, err := net.ResolveUDPAddr("udp", lc.Listen)
@@ -197,26 +273,26 @@ func run(ctx context.Context, cfg *Config) error {
 			}
 
 		case "trojan":
-			// 当 Trojan 挂载在 WebSocket 传输层后时，TLS 终止由外层负责，避免内层重复 Handshake
+			// 当 Trojan 挂载在 WebSocket 或 REALITY 传输层后时，TLS 终止由外层负责，避免内层重复 Handshake
 			trojanLC := lc
-			if lc.Transport != nil && lc.Transport.Type == "ws" {
+			if (lc.Transport != nil && lc.Transport.Type == "ws") || lc.Reality != nil {
 				trojanLC.TLS = nil
 			}
-			th, err := newTrojanHandler(trojanLC, out, guard, cfg.Limits, udpMgr)
+			th, err := newTrojanHandler(trojanLC, out, guard, cfg.Limits, listenerUDPMgr)
 			if err != nil {
 				return fmt.Errorf("trojan %s: %w", lc.Listen, err)
 			}
 			coreHandler = th.handle
 
 		case "vless":
-			vh, err := newVLESSHandler(lc, out, guard, cfg.Limits, udpMgr)
+			vh, err := newVLESSHandler(lc, out, guard, cfg.Limits, listenerUDPMgr)
 			if err != nil {
 				return fmt.Errorf("vless %s: %w", lc.Listen, err)
 			}
 			coreHandler = vh.handle
 
 		case "anytls":
-			ah, err := newAnyTLSHandler(lc, out, guard, cfg.Limits, udpMgr)
+			ah, err := newAnyTLSHandler(lc, out, guard, cfg.Limits, listenerUDPMgr)
 			if err != nil {
 				return fmt.Errorf("anytls %s: %w", lc.Listen, err)
 			}
@@ -251,6 +327,12 @@ func run(ctx context.Context, cfg *Config) error {
 					tlsCfg = &tls.Config{GetCertificate: cl.get, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
 				}
 			}
+			if lc.Type == "anytls" && (lc.Transport == nil || lc.Transport.Type != "ws") {
+				if tlsCfg == nil {
+					tlsCfg = &tls.Config{}
+				}
+				tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+			}
 			rh, err := newRealityHandler(lc.Reality, coreHandler, guard, cfg.Limits, tlsCfg)
 			if err != nil {
 				return fmt.Errorf("%s reality %s: %w", lc.Type, lc.Listen, err)
@@ -261,14 +343,10 @@ func run(ctx context.Context, cfg *Config) error {
 			if err != nil {
 				return fmt.Errorf("%s tls %s: %w", lc.Type, lc.Listen, err)
 			}
-			nextProtos := []string{"http/1.1"}
-			if lc.Type == "anytls" && (lc.Transport == nil || lc.Transport.Type != "ws") {
-				nextProtos = []string{"h2", "http/1.1"}
-			}
 			tlsCfg := &tls.Config{
 				GetCertificate: cl.get,
 				MinVersion:     tls.VersionTLS12,
-				NextProtos:     nextProtos,
+				NextProtos:     []string{"http/1.1"},
 				CipherSuites: []uint16{
 					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -335,42 +413,14 @@ func run(ctx context.Context, cfg *Config) error {
 	// 监控指标与订阅接口
 	var ms *http.Server
 	if cfg.MetricsListen != "" {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]int64{
-				"active":       stats.Active.Load(),
-				"total":        stats.Total.Load(),
-				"auth_fail":    stats.AuthFail.Load(),
-				"banned_drops": stats.Banned.Load(),
-				"rejected":     stats.Rejected.Load(),
-				"bytes_up":     stats.BytesUp.Load(),
-				"bytes_down":   stats.BytesDown.Load(),
-				"udp_sessions": udpMgr.activeSess.Load(),
-			})
-		})
-		mux.HandleFunc("/sub", func(w http.ResponseWriter, r *http.Request) {
-			if cfg.SubToken != "" {
-				token := r.URL.Query().Get("token")
-				if token == "" {
-					token = r.Header.Get("X-Sub-Token")
-				}
-				if subtle.ConstantTimeCompare([]byte(token), []byte(cfg.SubToken)) != 1 {
-					http.Error(w, "Unauthorized: invalid sub token", http.StatusUnauthorized)
-					return
-				}
-			}
-			pubHost := r.URL.Query().Get("host")
-			if pubHost == "" {
-				pubHost = r.Host
-				if h, _, err := net.SplitHostPort(pubHost); err == nil {
-					pubHost = h
-				}
-			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = w.Write([]byte(GenerateClientConfigs(cfg, ExportOptions{PublicHost: pubHost, PublicIP: r.URL.Query().Get("ip")})))
-		})
-		ms = &http.Server{Addr: cfg.MetricsListen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		ms = &http.Server{
+			Addr:              cfg.MetricsListen,
+			Handler:           newMetricsMux(cfg, udpMgr),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		go func() {
 			if err := ms.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				slog.Error("metrics server", "err", err)

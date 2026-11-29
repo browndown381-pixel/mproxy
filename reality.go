@@ -33,7 +33,54 @@ import (
 const (
 	realityReaderBufSize      = 16384 + 16
 	defaultRealityMaxTimeDiff = 120 * time.Second
+	realityReplayTTLSlack     = 30 * time.Second
+	maxRealityReplayEntries   = 65536
 )
+
+// realityReplayCache 双代有界 SessionID 重放防护缓存（防止在 max_time_diff 窗口内重放合法 ClientHello）
+type realityReplayCache struct {
+	mu   sync.Mutex
+	cur  map[[32]byte]int64
+	prev map[[32]byte]int64
+	max  int
+	ttl  time.Duration
+}
+
+func newRealityReplayCache(maxEntries int, ttl time.Duration) *realityReplayCache {
+	if maxEntries <= 0 {
+		maxEntries = maxRealityReplayEntries
+	}
+	if ttl <= 0 {
+		ttl = defaultRealityMaxTimeDiff + realityReplayTTLSlack
+	}
+	return &realityReplayCache{
+		cur:  make(map[[32]byte]int64),
+		prev: make(map[[32]byte]int64),
+		max:  maxEntries,
+		ttl:  ttl,
+	}
+}
+
+func (c *realityReplayCache) seenOrAdd(sid [32]byte, now time.Time) bool {
+	nowNano := now.UnixNano()
+	expNano := now.Add(c.ttl).UnixNano()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if exp, ok := c.cur[sid]; ok && nowNano < exp {
+		return true
+	}
+	if exp, ok := c.prev[sid]; ok && nowNano < exp {
+		return true
+	}
+	if len(c.cur) >= c.max {
+		c.prev = c.cur
+		c.cur = make(map[[32]byte]int64)
+	}
+	c.cur[sid] = expNano
+	return false
+}
 
 var realityReaderPool = sync.Pool{
 	New: func() any {
@@ -210,6 +257,7 @@ type realityHandler struct {
 	shortIDs    [][8]byte
 	maxTimeDiff time.Duration
 	nextProtos  []string
+	replay      *realityReplayCache
 	inner       Handler
 	guard       *Guard
 	lim         Limits
@@ -281,6 +329,7 @@ func newRealityHandler(cfg *RealityConfig, inner Handler, g *Guard, lim Limits, 
 		shortIDs:    shortIDs,
 		maxTimeDiff: maxTimeDiff,
 		nextProtos:  nextProtos,
+		replay:      newRealityReplayCache(maxRealityReplayEntries, maxTimeDiff+realityReplayTTLSlack),
 		inner:       inner,
 		guard:       g,
 		lim:         lim,
@@ -500,6 +549,14 @@ func (h *realityHandler) authenticate(info *clientHelloInfo, now time.Time) ([]b
 			}
 		}
 		if !matched {
+			return nil, false
+		}
+	}
+
+	if h.replay != nil {
+		var sidKey [32]byte
+		copy(sidKey[:], info.sessionID)
+		if h.replay.seenOrAdd(sidKey, now) {
 			return nil, false
 		}
 	}
