@@ -42,9 +42,24 @@ type Limits struct {
 }
 
 type OutboundConfig struct {
-	DialTimeout  Duration `json:"dial_timeout"`
-	BlockPrivate bool     `json:"block_private"` // 禁止经代理访问内网/回环地址（防 SSRF）
-	Bind         string   `json:"bind"`          // 可选：出站绑定的本地源 IP
+	DialTimeout        Duration `json:"dial_timeout"`
+	BlockPrivate       bool     `json:"block_private"` // 禁止经代理访问内网/回环地址（防 SSRF）
+	Bind               string   `json:"bind"`          // 可选：出站绑定的本地源 IP
+	DNSServers         []string `json:"dns_servers,omitempty"`
+	HappyEyeballsDelay Duration `json:"happy_eyeballs_delay,omitempty"`
+	BlockQUICOnTCP     *bool    `json:"block_quic_on_tcp,omitempty"`
+}
+
+func (c OutboundConfig) IsBlockQUICOnTCP() bool {
+	if c.BlockQUICOnTCP == nil {
+		return true
+	}
+	return *c.BlockQUICOnTCP
+}
+
+type AnyTLSConfig struct {
+	Password      string   `json:"password,omitempty"`
+	PaddingScheme []string `json:"padding_scheme,omitempty"`
 }
 
 type TLSConfig struct {
@@ -58,20 +73,22 @@ type TransportConfig struct {
 }
 
 type ListenerConfig struct {
-	Type   string `json:"type"`   // vless | hysteria2 | trojan | shadowsocks | socks5 | http
+	Type   string `json:"type"`   // vless | anytls | hysteria2 | trojan | shadowsocks | socks5 | http
 	Listen string `json:"listen"` // 监听地址，例如 "0.0.0.0:443" 或 "0.0.0.0:80"
 	UDP    *bool  `json:"udp"`    // 是否开启 UDP 中继支持（默认开启）
 
-	Transport             *TransportConfig  `json:"transport"`              // 传输层配置（tcp 或 ws CDN 中转）
-	TLS                   *TLSConfig        `json:"tls"`                    // TLS 证书配置
-	Reality               *RealityConfig    `json:"reality"`                // Reality 强抗封锁伪装配置
-	Hy2                   *Hy2Config        `json:"hy2"`                    // Hysteria 2 协议配置
-	Passwords             []string          `json:"passwords"`              // trojan 密码 / vless UUID 列表 / hy2 密码
-	Fallback              string            `json:"fallback"`               // 探测回落网站地址（如 127.0.0.1:8080）
-	FallbackProxyProtocol bool              `json:"fallback_proxy_protocol"`// 向回落站点发送 PROXY protocol v1 头
-	Method                string            `json:"method"`                 // shadowsocks 加密算法: aes-128-gcm | aes-256-gcm
-	Password              string            `json:"password"`               // shadowsocks / hysteria2 密码
-	Users                 map[string]string `json:"users"`                  // socks5 / http 用户名密码，或 vless 用户->UUID
+	Transport             *TransportConfig  `json:"transport"`               // 传输层配置（tcp 或 ws CDN 中转）
+	TLS                   *TLSConfig        `json:"tls"`                     // TLS 证书配置
+	Reality               *RealityConfig    `json:"reality"`                 // Reality 强抗封锁伪装配置
+	Hy2                   *Hy2Config        `json:"hy2"`                     // Hysteria 2 协议配置
+	AnyTLS                *AnyTLSConfig     `json:"anytls,omitempty"`        // AnyTLS 多路复用与填充配置
+	Flow                  string            `json:"flow,omitempty"`          // VLESS 流控模式（如 xtls-rprx-vision）
+	Passwords             []string          `json:"passwords"`               // trojan 密码 / vless UUID 列表 / hy2 密码
+	Fallback              string            `json:"fallback"`                // 探测回落网站地址（如 127.0.0.1:8080）
+	FallbackProxyProtocol bool              `json:"fallback_proxy_protocol"` // 向回落站点发送 PROXY protocol v1 头
+	Method                string            `json:"method"`                  // shadowsocks 加密算法: aes-128-gcm | aes-256-gcm
+	Password              string            `json:"password"`                // shadowsocks / hysteria2 / anytls 密码
+	Users                 map[string]string `json:"users"`                   // socks5 / http 用户名密码，或 vless 用户->UUID
 }
 
 func (l *ListenerConfig) IsUDP() bool {
@@ -138,6 +155,13 @@ func setDefaults(c *Config) {
 	if c.Outbound.DialTimeout.Duration == 0 {
 		c.Outbound.DialTimeout.Duration = 8 * time.Second
 	}
+	if c.Outbound.HappyEyeballsDelay.Duration <= 0 {
+		c.Outbound.HappyEyeballsDelay.Duration = 150 * time.Millisecond
+	}
+	if c.Outbound.BlockQUICOnTCP == nil {
+		blockQUIC := true
+		c.Outbound.BlockQUICOnTCP = &blockQUIC
+	}
 	for i := range c.Listeners {
 		if c.Listeners[i].UDP == nil {
 			enable := true
@@ -163,6 +187,14 @@ func (c *Config) validate() error {
 			isWS := l.Transport != nil && l.Transport.Type == "ws"
 			if !isWS && l.Reality == nil && (l.TLS == nil || l.TLS.Cert == "" || l.TLS.Key == "") {
 				return fmt.Errorf("listeners[%d]: vless requires tls, reality, or websocket transport configuration", i)
+			}
+		case "anytls":
+			isWS := l.Transport != nil && l.Transport.Type == "ws"
+			if !isWS && l.Reality == nil && (l.TLS == nil || l.TLS.Cert == "" || l.TLS.Key == "") {
+				return fmt.Errorf("listeners[%d]: anytls requires tls (cert and key), reality, or websocket transport configuration", i)
+			}
+			if l.Password == "" && (l.AnyTLS == nil || l.AnyTLS.Password == "") && len(l.Passwords) == 0 && len(l.Users) == 0 {
+				return fmt.Errorf("listeners[%d]: anytls requires password", i)
 			}
 		case "hysteria2", "hy2":
 			if l.TLS == nil || l.TLS.Cert == "" || l.TLS.Key == "" {

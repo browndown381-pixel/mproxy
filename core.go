@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -263,13 +264,17 @@ func (g *Guard) Fail(ip netip.Addr) {
 	}
 }
 
-// ---------- 智能出站拨号（IPv6 路由自检 + Stale-While-Revalidate DNS 缓存 + SSRF 防护） ----------
+// ---------- 智能出站拨号（多源并发快速 DNS + RFC 8305 Happy Eyeballs v2 + SWR 缓存 + SSRF 防护） ----------
+
+var bootDefaultResolver = net.DefaultResolver
 
 const (
-	maxDNSCacheEntries = 4096
-	dnsCacheTTL        = 2 * time.Minute
-	dnsCacheSWRWindow  = 2 * time.Minute
-	dnsLookupTimeout   = 4 * time.Second
+	maxDNSCacheEntries       = 4096
+	dnsCacheTTL              = 2 * time.Minute
+	dnsCacheSWRWindow        = 2 * time.Minute
+	dnsLookupTimeout         = 4 * time.Second
+	defaultHappyEyeballsWait = 150 * time.Millisecond
+	maxHappyEyeballsIPs      = 4
 )
 
 type dnsEntry struct {
@@ -285,15 +290,28 @@ type dnsFlightCall struct {
 }
 
 type Outbound struct {
-	d            net.Dialer
-	blockPrivate bool
-	bind         string
-	hasIPv6      bool
-	dnsMu        sync.RWMutex
-	dnsCache     map[string]dnsEntry
-	flightMu     sync.Mutex
-	inFlight     map[string]*dnsFlightCall
-	lookupIP     func(ctx context.Context, network, host string) ([]net.IP, error)
+	d                   net.Dialer
+	blockPrivate        bool
+	bind                string
+	bindIP              net.IP
+	hasIPv6             bool
+	dnsServers          []string
+	dnsResolvers        []*net.Resolver
+	customDNSConfigured bool
+	happyDelay          time.Duration
+	blockQUICOnTCP      bool
+	dnsMu               sync.RWMutex
+	dnsCache            map[string]dnsEntry
+	flightMu            sync.Mutex
+	inFlight            map[string]*dnsFlightCall
+	lookupIP            func(ctx context.Context, network, host string) ([]net.IP, error)
+}
+
+func (o *Outbound) BlockQUICOnTCP() bool {
+	if o == nil {
+		return true
+	}
+	return o.blockQUICOnTCP
 }
 
 func (o *Outbound) InvalidateDNS(host string) {
@@ -305,24 +323,75 @@ func (o *Outbound) InvalidateDNS(host string) {
 	o.dnsMu.Unlock()
 }
 
+func normalizeDNSServers(raw []string) ([]string, bool) {
+	var out []string
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err == nil {
+			out = append(out, s)
+			continue
+		}
+		bare := strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
+		out = append(out, net.JoinHostPort(bare, "53"))
+	}
+	if len(out) > 0 {
+		return out, true
+	}
+	return []string{"1.1.1.1:53", "8.8.8.8:53"}, false
+}
+
+func udpDialTo(serverAddr string, localIP net.IP) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		if localIP != nil {
+			if host, _, err := net.SplitHostPort(serverAddr); err == nil {
+				if srvIP := net.ParseIP(host); srvIP != nil && (srvIP.To4() != nil) == (localIP.To4() != nil) {
+					if strings.HasPrefix(network, "tcp") {
+						d.LocalAddr = &net.TCPAddr{IP: localIP}
+					} else {
+						d.LocalAddr = &net.UDPAddr{IP: localIP}
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(network, "tcp") {
+			return d.DialContext(ctx, network, serverAddr)
+		}
+		return d.DialContext(ctx, "udp", serverAddr)
+	}
+}
+
 func NewOutbound(c OutboundConfig) (*Outbound, error) {
+	dnsServers, customDNS := normalizeDNSServers(c.DNSServers)
+	happyDelay := c.HappyEyeballsDelay.Duration
+	if happyDelay <= 0 {
+		happyDelay = defaultHappyEyeballsWait
+	}
 	o := &Outbound{
-		blockPrivate: c.BlockPrivate,
-		bind:         c.Bind,
-		dnsCache:     make(map[string]dnsEntry),
-		inFlight:     make(map[string]*dnsFlightCall),
+		blockPrivate:        c.BlockPrivate,
+		bind:                c.Bind,
+		dnsServers:          dnsServers,
+		customDNSConfigured: customDNS,
+		happyDelay:          happyDelay,
+		blockQUICOnTCP:      c.IsBlockQUICOnTCP(),
+		dnsCache:            make(map[string]dnsEntry),
+		inFlight:            make(map[string]*dnsFlightCall),
 	}
 	o.d = net.Dialer{
 		Timeout:       c.DialTimeout.Duration,
 		KeepAlive:     30 * time.Second,
-		FallbackDelay: 250 * time.Millisecond,
+		FallbackDelay: happyDelay,
 	}
 	if c.Bind != "" {
 		ip, err := netip.ParseAddr(c.Bind)
 		if err != nil {
 			return nil, fmt.Errorf("outbound.bind: %w", err)
 		}
-		o.d.LocalAddr = &net.TCPAddr{IP: ip.AsSlice()}
+		o.bindIP = ip.AsSlice()
+		o.d.LocalAddr = &net.TCPAddr{IP: o.bindIP}
 		o.hasIPv6 = ip.Is6()
 	} else if probe6, err := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 53}); err == nil {
 		// 零流量内核路由表探测：仅当本机真正具备公网全局 IPv6 路由时才启用 AAAA 解析，彻底消灭 AWS EC2 单栈主机 7s IPv6 黑洞卡顿
@@ -331,6 +400,15 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 		if localIP != nil && !localIP.IsLoopback() && !localIP.IsLinkLocalUnicast() && !localIP.IsUnspecified() {
 			o.hasIPv6 = true
 		}
+	}
+
+	o.dnsResolvers = make([]*net.Resolver, 0, len(dnsServers))
+	for _, srv := range dnsServers {
+		srvAddr := srv
+		o.dnsResolvers = append(o.dnsResolvers, &net.Resolver{
+			PreferGo: true,
+			Dial:     udpDialTo(srvAddr, o.bindIP),
+		})
 	}
 
 	if c.BlockPrivate {
@@ -363,6 +441,30 @@ func isBlockedIP(ip net.IP) bool {
 			nip.IsInterfaceLocalMulticast()
 	}
 	return true
+}
+
+func (o *Outbound) filterRoutableIPs(ips []net.IP) []net.IP {
+	var v4, v6 []net.IP
+	for _, ip := range ips {
+		if o.blockPrivate && isBlockedIP(ip) {
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			v4 = append(v4, ip4)
+		} else if o.hasIPv6 {
+			v6 = append(v6, ip)
+		}
+	}
+	return append(v4, v6...)
+}
+
+func (o *Outbound) clearDNSRefreshing(host string) {
+	o.dnsMu.Lock()
+	if cur, exists := o.dnsCache[host]; exists {
+		cur.refreshing = false
+		o.dnsCache[host] = cur
+	}
+	o.dnsMu.Unlock()
 }
 
 func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, error) {
@@ -407,45 +509,157 @@ func (o *Outbound) lookupAndCache(ctx context.Context, host string) ([]net.IP, e
 	}
 }
 
-func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP, error) {
-	netProto := "ip4"
-	if o.hasIPv6 {
-		netProto = "ip"
-	}
-	lookupFn := o.lookupIP
-	if lookupFn == nil {
-		lookupFn = net.DefaultResolver.LookupIP
-	}
+func (o *Outbound) lookupSingleProto(ctx context.Context, lookupFn func(context.Context, string, string) ([]net.IP, error), netProto, host string) ([]net.IP, error) {
 	ips, err := lookupFn(ctx, netProto, host)
 	if err != nil {
-		o.dnsMu.Lock()
-		if cur, exists := o.dnsCache[host]; exists {
-			cur.refreshing = false
-			o.dnsCache[host] = cur
-		}
-		o.dnsMu.Unlock()
 		return nil, err
 	}
+	valid := o.filterRoutableIPs(ips)
+	if len(valid) == 0 {
+		return nil, errors.New("no routable destination ip available")
+	}
+	return valid, nil
+}
 
-	var v4, v6 []net.IP
-	for _, ip := range ips {
-		if o.blockPrivate && isBlockedIP(ip) {
-			continue
+func isDefinitiveDNSMiss(err error) bool {
+	if err == nil {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsNotFound && !dnsErr.IsTimeout && !dnsErr.IsTemporary
+	}
+	return false
+}
+
+func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) ([]net.IP, error) {
+	servers := o.dnsServers
+	if len(servers) == 0 {
+		servers = []string{"1.1.1.1:53", "8.8.8.8:53"}
+	}
+	total := 1 + len(servers)
+
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	type raceResult struct {
+		ips []net.IP
+		err error
+	}
+	ch := make(chan raceResult, total)
+
+	defResolver := net.DefaultResolver
+	go func() {
+		ips, err := defResolver.LookupIP(raceCtx, netProto, host)
+		if err != nil {
+			ch <- raceResult{err: err}
+			return
 		}
-		if ip4 := ip.To4(); ip4 != nil {
-			v4 = append(v4, ip4)
-		} else if o.hasIPv6 {
-			v6 = append(v6, ip)
+		ch <- raceResult{ips: o.filterRoutableIPs(ips)}
+	}()
+
+	for i, srv := range servers {
+		var r *net.Resolver
+		if i < len(o.dnsResolvers) && o.dnsResolvers[i] != nil && len(o.dnsResolvers) == len(servers) {
+			r = o.dnsResolvers[i]
+		} else {
+			r = &net.Resolver{
+				PreferGo: true,
+				Dial:     udpDialTo(srv, o.bindIP),
+			}
+		}
+		go func(res *net.Resolver) {
+			ips, err := res.LookupIP(raceCtx, netProto, host)
+			if err != nil {
+				ch <- raceResult{err: err}
+				return
+			}
+			ch <- raceResult{ips: o.filterRoutableIPs(ips)}
+		}(r)
+	}
+
+	var (
+		lastErr     error
+		missTimer   *time.Timer
+		missTimerCh <-chan time.Time
+	)
+	defer func() {
+		if missTimer != nil {
+			missTimer.Stop()
+		}
+	}()
+
+	for i := 0; i < total; i++ {
+		select {
+		case res := <-ch:
+			if len(res.ips) > 0 {
+				raceCancel()
+				return res.ips, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+			// 一旦任一存活上游明确返回 NODATA/NXDOMAIN，仅留 30ms 宽限窗口给其余上游，杜绝黑洞 DNS 拖慢纯 IPv6 回退
+			if missTimer == nil && i < total-1 && isDefinitiveDNSMiss(res.err) {
+				missTimer = time.NewTimer(30 * time.Millisecond)
+				missTimerCh = missTimer.C
+			}
+		case <-missTimerCh:
+			raceCancel()
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("no routable destination ip available")
+		case <-ctx.Done():
+			raceCancel()
+			return nil, ctx.Err()
 		}
 	}
-	valid := append(v4, v6...)
-	if len(valid) == 0 {
-		o.dnsMu.Lock()
-		if cur, exists := o.dnsCache[host]; exists {
-			cur.refreshing = false
-			o.dnsCache[host] = cur
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no routable destination ip available")
+}
+
+func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP, error) {
+	var (
+		valid []net.IP
+		err   error
+	)
+
+	// 单元测试安全守卫：若测试显式挂载了 o.lookupIP 或替换了 net.DefaultResolver（且未配置自定义 DNSServers），严格走单解析器路径
+	if o.lookupIP != nil || (net.DefaultResolver != bootDefaultResolver && !o.customDNSConfigured) {
+		lookupFn := o.lookupIP
+		if lookupFn == nil {
+			lookupFn = net.DefaultResolver.LookupIP
 		}
-		o.dnsMu.Unlock()
+		valid, err = o.lookupSingleProto(ctx, lookupFn, "ip4", host)
+		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil {
+			if v6, err6 := o.lookupSingleProto(ctx, lookupFn, "ip6", host); len(v6) > 0 {
+				valid = v6
+				err = nil
+			} else if err == nil {
+				err = err6
+			}
+		}
+	} else {
+		// 生产态极速多源并发解析：并发竞速查询 IPv4 A 记录，任意上游返回即刻取消其余请求并秒级返回，彻底无视慢速/黑洞 AAAA
+		valid, err = o.raceLookupProto(ctx, "ip4", host)
+		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil {
+			if v6, err6 := o.raceLookupProto(ctx, "ip6", host); len(v6) > 0 {
+				valid = v6
+				err = nil
+			} else if err == nil {
+				err = err6
+			}
+		}
+	}
+
+	if len(valid) == 0 {
+		o.clearDNSRefreshing(host)
+		if err != nil {
+			return nil, err
+		}
 		return nil, errors.New("no routable destination ip available")
 	}
 
@@ -515,6 +729,53 @@ func (o *Outbound) evictDNSCacheLocked(now time.Time, incomingHost string) {
 	}
 }
 
+// LookupCachedIPs 纳秒级无网络阻塞查询 IP 字面量或本地 DNS 缓存（含 SWR 宽限窗口及后台静默刷新）
+func (o *Outbound) LookupCachedIPs(host string) ([]net.IP, bool) {
+	if o == nil || host == "" {
+		return nil, false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if o.blockPrivate && isBlockedIP(ip) {
+			return nil, false
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return []net.IP{ip4}, true
+		}
+		return []net.IP{ip}, true
+	}
+
+	now := time.Now()
+	o.dnsMu.RLock()
+	e, ok := o.dnsCache[host]
+	o.dnsMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if now.Before(e.expiresAt) {
+		return e.ips, true
+	}
+	// Stale-While-Revalidate: 过期 2 分钟内零等待返回缓存 IP，后台异步刷新
+	if now.Sub(e.expiresAt) < dnsCacheSWRWindow {
+		o.dnsMu.Lock()
+		cur, stillOK := o.dnsCache[host]
+		needRefresh := stillOK && !cur.refreshing && now.After(cur.expiresAt)
+		if needRefresh {
+			cur.refreshing = true
+			o.dnsCache[host] = cur
+		}
+		o.dnsMu.Unlock()
+		if needRefresh {
+			go func(h string) {
+				rctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+				defer cancel()
+				_, _ = o.lookupAndCache(rctx, h)
+			}(host)
+		}
+		return e.ips, true
+	}
+	return nil, false
+}
+
 func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		if o.blockPrivate && isBlockedIP(ip) {
@@ -526,33 +787,8 @@ func (o *Outbound) ResolveTarget(ctx context.Context, host string) ([]net.IP, er
 		return []net.IP{ip}, nil
 	}
 
-	now := time.Now()
-	o.dnsMu.RLock()
-	e, ok := o.dnsCache[host]
-	o.dnsMu.RUnlock()
-	if ok {
-		if now.Before(e.expiresAt) {
-			return e.ips, nil
-		}
-		// Stale-While-Revalidate: 过期 2 分钟内零等待返回缓存 IP，后台异步刷新
-		if now.Sub(e.expiresAt) < dnsCacheSWRWindow {
-			o.dnsMu.Lock()
-			cur, stillOK := o.dnsCache[host]
-			needRefresh := stillOK && !cur.refreshing && now.After(cur.expiresAt)
-			if needRefresh {
-				cur.refreshing = true
-				o.dnsCache[host] = cur
-			}
-			o.dnsMu.Unlock()
-			if needRefresh {
-				go func(h string) {
-					rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-					defer cancel()
-					_, _ = o.lookupAndCache(rctx, h)
-				}(host)
-			}
-			return e.ips, nil
-		}
+	if ips, ok := o.LookupCachedIPs(host); ok {
+		return ips, nil
 	}
 
 	return o.lookupAndCache(ctx, host)
@@ -569,42 +805,138 @@ func (o *Outbound) Dial(ctx context.Context, host string, port int) (net.Conn, e
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		network := "tcp4"
-		if o.hasIPv6 {
-			network = "tcp"
-		}
-		c, dialErr := o.d.DialContext(ctx, network, hostPort(host, port))
-		if dialErr == nil {
-			enableTCPNoDelay(c)
-		}
-		return c, dialErr
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("no routable destination ip available")
 	}
 
-	var lastErr error
-	for i, ip := range ips {
-		attemptCtx := ctx
-		var cancel context.CancelFunc
-		// 多候选 IP 时对前序节点设置 2s 快速故障切换，避免单个黑洞 IP 拖慢首屏
-		if i < len(ips)-1 {
-			attemptCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		}
-		c, err := o.d.DialContext(attemptCtx, "tcp", hostPort(ip.String(), port))
-		if cancel != nil {
-			cancel()
-		}
-		if err == nil {
-			if i > 0 && net.ParseIP(host) == nil {
-				o.promoteCachedIP(host, ip)
-			}
+	isDomain := net.ParseIP(host) == nil
+
+	// 单候选 IP 快路径：直接拨号，零额外协程与定时器开销
+	if len(ips) == 1 {
+		c, dialErr := o.d.DialContext(ctx, "tcp", hostPort(ips[0].String(), port))
+		if dialErr == nil {
 			enableTCPNoDelay(c)
 			return c, nil
 		}
-		lastErr = err
-		if ctx.Err() != nil {
-			break
+		if ctx.Err() == nil && isDomain {
+			o.InvalidateDNS(host)
+		}
+		return nil, dialErr
+	}
+
+	// RFC 8305 Happy Eyeballs v2 阶梯并发竞速拨号（最多取前 4 个候选 IP，间隔 150ms 并发推进）
+	maxCandidates := min(len(ips), maxHappyEyeballsIPs)
+	perAttemptTimeout := 4 * time.Second
+	if o.d.Timeout > 0 && o.d.Timeout < perAttemptTimeout {
+		perAttemptTimeout = o.d.Timeout
+	}
+	staggerDelay := o.happyDelay
+	if staggerDelay <= 0 {
+		staggerDelay = defaultHappyEyeballsWait
+	}
+
+	type dialResult struct {
+		idx  int
+		ip   net.IP
+		conn net.Conn
+		err  error
+	}
+
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	resCh := make(chan dialResult, maxCandidates)
+	var claimed atomic.Bool
+
+	launch := func(idx int) {
+		ip := ips[idx]
+		go func() {
+			attemptCtx, attemptCancel := context.WithTimeout(raceCtx, perAttemptTimeout)
+			c, dErr := o.d.DialContext(attemptCtx, "tcp", hostPort(ip.String(), port))
+			attemptCancel()
+			if dErr == nil {
+				if !claimed.CompareAndSwap(false, true) {
+					_ = c.Close()
+					return
+				}
+			}
+			resCh <- dialResult{idx: idx, ip: ip, conn: c, err: dErr}
+		}()
+	}
+
+	launch(0)
+	nextIdx := 1
+	inFlight := 1
+
+	staggerTimer := time.NewTimer(staggerDelay)
+	defer staggerTimer.Stop()
+	var timerCh <-chan time.Time = staggerTimer.C
+
+	var lastErr error
+	for inFlight > 0 || nextIdx < maxCandidates {
+		select {
+		case res := <-resCh:
+			if res.err == nil {
+				raceCancel()
+				if res.idx > 0 && isDomain {
+					o.promoteCachedIP(host, res.ip)
+				}
+				enableTCPNoDelay(res.conn)
+				return res.conn, nil
+			}
+			inFlight--
+			lastErr = res.err
+			// 若当前最新发起的候选节点在 150ms 内提前失败（如 ECONNREFUSED），立即启动下一候选无需傻等剩余延迟
+			if nextIdx < maxCandidates && (inFlight == 0 || res.idx == nextIdx-1) {
+				if timerCh != nil {
+					if !staggerTimer.Stop() {
+						select {
+						case <-staggerTimer.C:
+						default:
+						}
+					}
+					timerCh = nil
+				}
+				launch(nextIdx)
+				nextIdx++
+				inFlight++
+				if nextIdx < maxCandidates {
+					staggerTimer.Reset(staggerDelay)
+					timerCh = staggerTimer.C
+				}
+			}
+
+		case <-timerCh:
+			timerCh = nil
+			if nextIdx < maxCandidates {
+				launch(nextIdx)
+				nextIdx++
+				inFlight++
+				if nextIdx < maxCandidates {
+					staggerTimer.Reset(staggerDelay)
+					timerCh = staggerTimer.C
+				}
+			}
+
+		case <-ctx.Done():
+			raceCancel()
+			if !claimed.CompareAndSwap(false, true) {
+				go func() {
+					for {
+						r := <-resCh
+						if r.conn != nil {
+							_ = r.conn.Close()
+							return
+						}
+					}
+				}()
+			}
+			return nil, ctx.Err()
 		}
 	}
-	if lastErr != nil && ctx.Err() == nil && net.ParseIP(host) == nil {
+
+	raceCancel()
+	if lastErr != nil && ctx.Err() == nil && isDomain {
 		o.InvalidateDNS(host)
 	}
 	return nil, lastErr

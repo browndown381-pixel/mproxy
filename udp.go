@@ -19,8 +19,8 @@ import (
 const (
 	maxUDPSessions                 = 4096
 	udpSocketBufferBytes           = 256 * 1024
-	udpDNSConcurrency              = 64
-	udpFastDNSTimeout              = 5 * time.Millisecond
+	udpDNSConcurrency              = 128
+	maxUDPPendingPerKey            = 32
 	udpSlowDNSTimeout              = 3 * time.Second
 	udpReaperInterval              = 5 * time.Second
 	udpDNSMaxTTL                   = 12 * time.Second
@@ -29,6 +29,16 @@ const (
 	removedTombstoneCap            = 64
 	maxConsecutiveUDPHandlerErrors = 16
 )
+
+var errQUICBlockedOnTCP = errors.New("udp port 443 (quic) blocked over tcp tunnel for fast http/2 fallback")
+
+func isTCPTunnelUDPKey(clientKey string) bool {
+	return strings.HasPrefix(clientKey, "vless:") ||
+		strings.HasPrefix(clientKey, "xudp:") ||
+		strings.HasPrefix(clientKey, "trojan:") ||
+		strings.HasPrefix(clientKey, "anytls:") ||
+		strings.HasPrefix(clientKey, "socks5:")
+}
 
 var (
 	udpSeq     atomic.Uint64
@@ -60,20 +70,36 @@ type removedTombstone struct {
 	atNano   int64
 }
 
+type udpPendingPkt struct {
+	targetPort   int
+	payload      []byte
+	respHandler  UDPResponseHandler
+	enqueuedNano int64
+}
+
+type udpPendingQueue struct {
+	clientKey  string
+	targetHost string
+	pkts       []udpPendingPkt
+}
+
 type UDPManager struct {
-	mu          sync.RWMutex
-	sessions    map[string]*UDPSession
-	timeout     time.Duration
-	outbound    *Outbound
-	activeSess  atomic.Int64
-	sessSeq     atomic.Uint64
-	dnsSem      chan struct{}
-	ctx         context.Context
-	cancel      context.CancelFunc
-	stop        chan struct{}
-	closed      atomic.Bool
-	removedRing [removedTombstoneCap]removedTombstone
-	removedIdx  int
+	mu           sync.RWMutex
+	sessions     map[string]*UDPSession
+	timeout      time.Duration
+	outbound     *Outbound
+	activeSess   atomic.Int64
+	sessSeq      atomic.Uint64
+	dnsSem       chan struct{}
+	pendingMu    sync.Mutex
+	pendingCount atomic.Int32
+	pendingDNS   map[string]*udpPendingQueue
+	ctx          context.Context
+	cancel       context.CancelFunc
+	stop         chan struct{}
+	closed       atomic.Bool
+	removedRing  [removedTombstoneCap]removedTombstone
+	removedIdx   int
 }
 
 func NewUDPManager(outbound *Outbound, timeout time.Duration) *UDPManager {
@@ -82,13 +108,14 @@ func NewUDPManager(outbound *Outbound, timeout time.Duration) *UDPManager {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &UDPManager{
-		sessions: make(map[string]*UDPSession),
-		timeout:  timeout,
-		outbound: outbound,
-		dnsSem:   make(chan struct{}, udpDNSConcurrency),
-		ctx:      ctx,
-		cancel:   cancel,
-		stop:     make(chan struct{}),
+		sessions:   make(map[string]*UDPSession),
+		timeout:    timeout,
+		outbound:   outbound,
+		dnsSem:     make(chan struct{}, udpDNSConcurrency),
+		pendingDNS: make(map[string]*udpPendingQueue),
+		ctx:        ctx,
+		cancel:     cancel,
+		stop:       make(chan struct{}),
 	}
 	go m.reaperLoop()
 	return m
@@ -173,6 +200,15 @@ func (m *UDPManager) RemoveSession(clientKey string) {
 		sess = s
 	}
 	m.mu.Unlock()
+	if m.pendingCount.Load() > 0 {
+		m.pendingMu.Lock()
+		for _, q := range m.pendingDNS {
+			if q.clientKey == clientKey {
+				q.pkts = nil
+			}
+		}
+		m.pendingMu.Unlock()
+	}
 	if sess != nil {
 		sess.cancel()
 		_ = sess.outConn.Close()
@@ -195,16 +231,33 @@ func (m *UDPManager) RemoveByPrefix(prefix string) {
 		}
 	}
 	m.mu.Unlock()
+	if m.pendingCount.Load() > 0 {
+		m.pendingMu.Lock()
+		for _, q := range m.pendingDNS {
+			if strings.HasPrefix(q.clientKey, prefix) {
+				q.pkts = nil
+			}
+		}
+		m.pendingMu.Unlock()
+	}
 	for _, sess := range toClose {
 		sess.cancel()
 		_ = sess.outConn.Close()
 	}
 }
 
-// SendPacket 转发客户端的一个 UDP 数据包到目标地址（缓存未命中且慢速 DNS 时自动切入有界异步解析，绝不阻塞调用方读循环）
+// SendPacket 转发客户端的一个 UDP 数据包到目标地址（自动按协议前缀识别 TCP 隧道并应用 QUIC 阻断与零等待异步保序解析）
 func (m *UDPManager) SendPacket(clientKey string, targetHost string, targetPort int, payload []byte, respHandler UDPResponseHandler) error {
+	return m.SendPacketWithPolicy(clientKey, targetHost, targetPort, payload, isTCPTunnelUDPKey(clientKey), respHandler)
+}
+
+// SendPacketWithPolicy 按显式隧道策略转发 UDP 数据包（零 5ms 阻塞等待 + 单 (clientKey, targetHost) 严格 FIFO 保序异步 DNS）
+func (m *UDPManager) SendPacketWithPolicy(clientKey, targetHost string, targetPort int, payload []byte, overTCP bool, respHandler UDPResponseHandler) error {
 	if m.closed.Load() {
 		return net.ErrClosed
+	}
+	if overTCP && targetPort == 443 && m.outbound != nil && m.outbound.BlockQUICOnTCP() {
+		return errQUICBlockedOnTCP
 	}
 
 	// 快路径 1: IP 字面量（零网络等待，同步完成 SSRF 策略校验与发送）
@@ -216,51 +269,134 @@ func (m *UDPManager) SendPacket(clientKey string, targetHost string, targetPort 
 		return m.sendResolved(clientKey, ips, targetPort, payload, respHandler, 0)
 	}
 
-	// 快路径 2: 域名 5ms 快速探测（命中 Outbound.dnsCache 仅需纳秒级，或命中本机高速缓存）
-	fastCtx, fastCancel := context.WithTimeout(m.ctx, udpFastDNSTimeout)
-	ips, err := m.outbound.ResolveTarget(fastCtx, targetHost)
-	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(fastCtx.Err(), context.DeadlineExceeded)
-	if !timedOut && err != nil {
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			timedOut = true
+	// 快路径 2: 域名命中内存缓存（含 SWR 宽限窗口），纳秒级零等待同步发送；
+	// 若同一 (clientKey, targetHost) 仍有在途队列正在冲刷，则入队尾严格保持 FIFO 顺序
+	if ips, ok := m.outbound.LookupCachedIPs(targetHost); ok {
+		if m.pendingCount.Load() == 0 {
+			return m.sendResolved(clientKey, ips, targetPort, payload, respHandler, 0)
 		}
-	}
-	fastCancel()
-
-	if err == nil {
+		qKey := clientKey + "\x00" + targetHost
+		m.pendingMu.Lock()
+		if q, exists := m.pendingDNS[qKey]; exists {
+			if len(q.pkts) >= maxUDPPendingPerKey {
+				m.pendingMu.Unlock()
+				return errors.New("udp pending dns queue full for target")
+			}
+			pktCopy := append([]byte(nil), payload...)
+			q.pkts = append(q.pkts, udpPendingPkt{
+				targetPort:   targetPort,
+				payload:      pktCopy,
+				respHandler:  respHandler,
+				enqueuedNano: time.Now().UnixNano(),
+			})
+			m.pendingMu.Unlock()
+			return nil
+		}
+		m.pendingMu.Unlock()
 		return m.sendResolved(clientKey, ips, targetPort, payload, respHandler, 0)
 	}
-	if !timedOut {
-		return fmt.Errorf("resolve udp dst %s: %w", targetHost, err)
-	}
 
-	// 慢路径: 缓存未命中且上游 DNS >5ms，拷贝 payload 并投递至有界异步池，避免卡死多路复用读循环
+	// 慢路径: 缓存未命中，零阻塞排入按 (clientKey, targetHost) 聚合的有界 FIFO 队列
+	return m.enqueuePendingDNS(clientKey, targetHost, targetPort, payload, respHandler)
+}
+
+func (m *UDPManager) enqueuePendingDNS(clientKey, targetHost string, targetPort int, payload []byte, respHandler UDPResponseHandler) error {
+	qKey := clientKey + "\x00" + targetHost
+	pktCopy := append([]byte(nil), payload...)
+	enqueuedNano := time.Now().UnixNano()
+
+	m.pendingMu.Lock()
 	if m.closed.Load() {
+		m.pendingMu.Unlock()
 		return net.ErrClosed
 	}
+	if q, exists := m.pendingDNS[qKey]; exists {
+		if len(q.pkts) >= maxUDPPendingPerKey {
+			m.pendingMu.Unlock()
+			return errors.New("udp pending dns queue full for target")
+		}
+		q.pkts = append(q.pkts, udpPendingPkt{
+			targetPort:   targetPort,
+			payload:      pktCopy,
+			respHandler:  respHandler,
+			enqueuedNano: enqueuedNano,
+		})
+		m.pendingMu.Unlock()
+		return nil
+	}
+
 	select {
 	case m.dnsSem <- struct{}{}:
 	default:
+		m.pendingMu.Unlock()
 		return errors.New("udp dns queue full")
 	}
 
-	pktCopy := append([]byte(nil), payload...)
-	enqueuedNano := time.Now().UnixNano()
-	go func() {
-		defer func() { <-m.dnsSem }()
-		if m.closed.Load() {
-			return
-		}
-		rctx, rcancel := context.WithTimeout(m.ctx, udpSlowDNSTimeout)
-		resolvedIPs, rerr := m.outbound.ResolveTarget(rctx, targetHost)
-		rcancel()
-		if rerr != nil || m.closed.Load() {
-			return
-		}
-		_ = m.sendResolved(clientKey, resolvedIPs, targetPort, pktCopy, respHandler, enqueuedNano)
-	}()
+	q := &udpPendingQueue{
+		clientKey:  clientKey,
+		targetHost: targetHost,
+		pkts:       make([]udpPendingPkt, 0, 4),
+	}
+	q.pkts = append(q.pkts, udpPendingPkt{
+		targetPort:   targetPort,
+		payload:      pktCopy,
+		respHandler:  respHandler,
+		enqueuedNano: enqueuedNano,
+	})
+	m.pendingDNS[qKey] = q
+	m.pendingCount.Add(1)
+	m.pendingMu.Unlock()
+
+	go m.runPendingDNSWorker(qKey, q)
 	return nil
+}
+
+func (m *UDPManager) runPendingDNSWorker(qKey string, q *udpPendingQueue) {
+	defer func() { <-m.dnsSem }()
+
+	cleanupQueue := func() {
+		m.pendingMu.Lock()
+		if m.pendingDNS[qKey] == q {
+			delete(m.pendingDNS, qKey)
+			m.pendingCount.Add(-1)
+		}
+		m.pendingMu.Unlock()
+	}
+
+	if m.closed.Load() {
+		cleanupQueue()
+		return
+	}
+
+	rctx, rcancel := context.WithTimeout(m.ctx, udpSlowDNSTimeout)
+	resolvedIPs, rerr := m.outbound.ResolveTarget(rctx, q.targetHost)
+	rcancel()
+	if rerr != nil || m.closed.Load() {
+		cleanupQueue()
+		return
+	}
+
+	for {
+		m.pendingMu.Lock()
+		if len(q.pkts) == 0 || m.closed.Load() {
+			if m.pendingDNS[qKey] == q {
+				delete(m.pendingDNS, qKey)
+				m.pendingCount.Add(-1)
+			}
+			m.pendingMu.Unlock()
+			return
+		}
+		batch := q.pkts
+		q.pkts = nil
+		m.pendingMu.Unlock()
+
+		for _, pkt := range batch {
+			if m.closed.Load() {
+				break
+			}
+			_ = m.sendResolved(q.clientKey, resolvedIPs, pkt.targetPort, pkt.payload, pkt.respHandler, pkt.enqueuedNano)
+		}
+	}
 }
 
 func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int, payload []byte, respHandler UDPResponseHandler, asyncEnqueuedNano int64) error {
@@ -469,6 +605,11 @@ func (m *UDPManager) Close() {
 		m.cancel()
 		close(m.stop)
 	}
+	m.pendingMu.Lock()
+	for _, q := range m.pendingDNS {
+		q.pkts = nil
+	}
+	m.pendingMu.Unlock()
 	m.mu.Lock()
 	toClose := make([]*UDPSession, 0, len(m.sessions))
 	for _, sess := range m.sessions {

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -212,7 +213,7 @@ func (h *trojanHandler) handleTrojanUDP(ctx context.Context, tc net.Conn, br *bu
 			return
 		}
 
-		_ = h.udpMgr.SendPacket(clientKey, tHost, tPort, payload, func(respHost string, respPort int, respPayload []byte) error {
+		err = h.udpMgr.SendPacketWithPolicy(clientKey, tHost, tPort, payload, true, func(respHost string, respPort int, respPayload []byte) error {
 			if len(respPayload) > 65535 {
 				return nil
 			}
@@ -236,6 +237,12 @@ func (h *trojanHandler) handleTrojanUDP(ctx context.Context, tc net.Conn, br *bu
 			}
 			return err
 		})
+		if errors.Is(err, errQUICBlockedOnTCP) {
+			continue
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 	}
 }
 

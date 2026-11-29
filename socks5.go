@@ -187,7 +187,7 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 			payload := buf[3+offset : n]
 
 			clientKey := fmt.Sprintf("socks5:%s", rAddr.String())
-			_ = h.udpMgr.SendPacket(clientKey, tHost, tPort, payload, func(respHost string, respPort int, respPayload []byte) error {
+			err = h.udpMgr.SendPacketWithPolicy(clientKey, tHost, tPort, payload, true, func(respHost string, respPort int, respPayload []byte) error {
 				clientMu.RLock()
 				target := clientUDPAddr
 				clientMu.RUnlock()
@@ -203,6 +203,12 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 				_, err = udpLn.WriteToUDP(packet, target)
 				return err
 			})
+			if errors.Is(err, errQUICBlockedOnTCP) {
+				continue
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 		}
 	}()
 

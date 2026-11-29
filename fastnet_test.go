@@ -1,0 +1,661 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// buildTestDNSReply parses a standard DNS query (A=1 or AAAA=28) and builds a valid DNS response.
+func buildTestDNSReply(query []byte, aIP net.IP, aaaaIP net.IP) (qname string, qtype uint16, resp []byte) {
+	if len(query) < 12 {
+		return "", 0, nil
+	}
+	pos := 12
+	var labels []string
+	for pos < len(query) && query[pos] != 0 {
+		l := int(query[pos])
+		if l&0xC0 != 0 || pos+1+l > len(query) {
+			return "", 0, nil
+		}
+		labels = append(labels, string(query[pos+1:pos+1+l]))
+		pos += 1 + l
+	}
+	if pos+5 > len(query) {
+		return "", 0, nil
+	}
+	qname = strings.ToLower(strings.Join(labels, "."))
+	qtype = binary.BigEndian.Uint16(query[pos+1 : pos+3])
+	endQuestion := pos + 5
+
+	resp = make([]byte, 12, endQuestion+32)
+	copy(resp[0:2], query[0:2])
+	binary.BigEndian.PutUint16(resp[2:4], 0x8180) // QR=1, RA=1, RCODE=0
+	binary.BigEndian.PutUint16(resp[4:6], 1)      // QDCOUNT=1
+
+	var rdata []byte
+	if qtype == 1 && aIP != nil {
+		if ip4 := aIP.To4(); ip4 != nil {
+			rdata = ip4
+		}
+	} else if qtype == 28 && aaaaIP != nil {
+		if ip16 := aaaaIP.To16(); ip16 != nil && aaaaIP.To4() == nil {
+			rdata = ip16
+		}
+	}
+
+	if len(rdata) > 0 {
+		binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT=1
+	}
+	resp = append(resp, query[12:endQuestion]...)
+	if len(rdata) > 0 {
+		ans := make([]byte, 12+len(rdata))
+		binary.BigEndian.PutUint16(ans[0:2], 0xC00C) // pointer to QNAME
+		binary.BigEndian.PutUint16(ans[2:4], qtype)
+		binary.BigEndian.PutUint16(ans[4:6], 1) // IN
+		binary.BigEndian.PutUint32(ans[6:10], 60)
+		binary.BigEndian.PutUint16(ans[10:12], uint16(len(rdata)))
+		copy(ans[12:], rdata)
+		resp = append(resp, ans...)
+	}
+	return qname, qtype, resp
+}
+
+func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
+	// 1. Verify bare IP & IPv6 normalization in normalizeDNSServers.
+	norm, custom := normalizeDNSServers([]string{" 1.1.1.1 ", "2606:4700:4700::1111", "8.8.8.8:5353", ""})
+	if !custom || len(norm) != 3 || norm[0] != "1.1.1.1:53" || norm[1] != "[2606:4700:4700::1111]:53" || norm[2] != "8.8.8.8:5353" {
+		t.Fatalf("unexpected normalizeDNSServers result: custom=%v norm=%v", custom, norm)
+	}
+
+	// 2. Start a dead DNS server (drops everything) and a dual-stack DNS server:
+	//    - "dual.fastnet.test": A replies in 2ms (93.184.216.34), AAAA stalls for 2.2s!
+	//    - "v6only.fastnet.test": A replies immediately with NODATA (0 records), AAAA replies in 3ms with 2606:2800:220:1::1!
+	deadDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = deadDNS.Close() })
+
+	dualDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopDNS := make(chan struct{})
+	t.Cleanup(func() {
+		close(stopDNS)
+		_ = dualDNS.Close()
+	})
+
+	wantV4 := net.IPv4(93, 184, 216, 34)
+	wantV6 := net.ParseIP("2606:2800:220:1:248:1893:25c8:1946")
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, raddr, rerr := dualDNS.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			go func(q []byte, dst *net.UDPAddr) {
+				if len(q) < 12 {
+					return
+				}
+				// Peek QNAME and QTYPE via helper
+				qname, qtype, _ := buildTestDNSReply(q, nil, nil)
+				switch qname {
+				case "dual.fastnet.test":
+					if qtype == 28 {
+						// Slow AAAA (>2s) MUST never block IPv4 resolution!
+						select {
+						case <-stopDNS:
+							return
+						case <-time.After(2200 * time.Millisecond):
+						}
+						_, _, reply := buildTestDNSReply(q, wantV4, wantV6)
+						if reply != nil {
+							_, _ = dualDNS.WriteToUDP(reply, dst)
+						}
+						return
+					}
+					time.Sleep(2 * time.Millisecond)
+					_, _, reply := buildTestDNSReply(q, wantV4, nil)
+					if reply != nil {
+						_, _ = dualDNS.WriteToUDP(reply, dst)
+					}
+				case "v6only.fastnet.test":
+					time.Sleep(2 * time.Millisecond)
+					_, _, reply := buildTestDNSReply(q, nil, wantV6)
+					if reply != nil {
+						_, _ = dualDNS.WriteToUDP(reply, dst)
+					}
+				}
+			}(pkt, raddr)
+		}
+	}()
+
+	// Point DefaultResolver to deadDNS so no real external packets leave the sandbox,
+	// while passing explicit DNSServers so Outbound exercises the full parallel multi-DNS racer.
+	origResolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", deadDNS.LocalAddr().String())
+		},
+	}
+	t.Cleanup(func() { net.DefaultResolver = origResolver })
+
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout:  Duration{3 * time.Second},
+		BlockPrivate: true,
+		DNSServers:   []string{deadDNS.LocalAddr().String(), dualDNS.LocalAddr().String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.hasIPv6 = true // Enable dual-stack IPv6 fallback
+
+	// 2a. Dual-stack domain with dead first DNS + 2.2s slow AAAA MUST return IPv4 in <50ms!
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	ips, err := out.ResolveTarget(ctx, "dual.fastnet.test")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ResolveTarget(dual.fastnet.test) failed: %v", err)
+	}
+	if elapsed >= 50*time.Millisecond {
+		t.Fatalf("ResolveTarget waited too long (%v >= 50ms); should return IPv4 immediately without waiting for slow AAAA", elapsed)
+	}
+	if len(ips) != 1 || !ips[0].Equal(wantV4) {
+		t.Fatalf("unexpected resolved IPs for dual.fastnet.test: got %v, want [%v]", ips, wantV4)
+	}
+
+	// Verify LookupCachedIPs hits in ~nanoseconds and supports SWR background refresh.
+	cachedIPs, hit := out.LookupCachedIPs("dual.fastnet.test")
+	if !hit || len(cachedIPs) != 1 || !cachedIPs[0].Equal(wantV4) {
+		t.Fatalf("LookupCachedIPs miss or mismatch: hit=%v ips=%v", hit, cachedIPs)
+	}
+	out.dnsMu.Lock()
+	out.dnsCache["dual.fastnet.test"] = dnsEntry{
+		ips:       cachedIPs,
+		expiresAt: time.Now().Add(-10 * time.Second), // inside 2m SWR window
+	}
+	out.dnsMu.Unlock()
+	startSWR := time.Now()
+	swrIPs, swrHit := out.LookupCachedIPs("dual.fastnet.test")
+	if !swrHit || len(swrIPs) != 1 || !swrIPs[0].Equal(wantV4) || time.Since(startSWR) >= 5*time.Millisecond {
+		t.Fatalf("LookupCachedIPs SWR failed: hit=%v ips=%v elapsed=%v", swrHit, swrIPs, time.Since(startSWR))
+	}
+
+	// 2b. IPv6-only domain (empty A record) MUST fall back cleanly to AAAA when hasIPv6 == true!
+	startV6 := time.Now()
+	ipsV6, err := out.ResolveTarget(ctx, "v6only.fastnet.test")
+	elapsedV6 := time.Since(startV6)
+	if err != nil {
+		t.Fatalf("ResolveTarget(v6only.fastnet.test) failed: %v", err)
+	}
+	if elapsedV6 >= 100*time.Millisecond {
+		t.Fatalf("IPv6 fallback took too long: %v", elapsedV6)
+	}
+	if len(ipsV6) != 1 || !ipsV6[0].Equal(wantV6) {
+		t.Fatalf("unexpected IPv6 fallback result: got %v, want [%v]", ipsV6, wantV6)
+	}
+}
+
+func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var openServerConns atomic.Int32
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			openServerConns.Add(1)
+			go func(conn net.Conn) {
+				defer func() {
+					_ = conn.Close()
+					openServerConns.Add(-1)
+				}()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	livePort := ln.Addr().(*net.TCPAddr).Port
+
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout:        Duration{3 * time.Second},
+		HappyEyeballsDelay: Duration{150 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopBlackhole := make(chan struct{})
+	t.Cleanup(func() { close(stopBlackhole) })
+
+	blackholeIP := net.IPv4(127, 0, 0, 2)
+	fastIP := net.IPv4(127, 0, 0, 1)
+
+	var blackholeDials, fastDials atomic.Int32
+	out.d.Control = func(_, address string, _ syscall.RawConn) error {
+		h, _, sErr := net.SplitHostPort(address)
+		if sErr != nil {
+			return sErr
+		}
+		if h == blackholeIP.String() {
+			blackholeDials.Add(1)
+			select {
+			case <-stopBlackhole:
+			case <-time.After(2500 * time.Millisecond):
+			}
+			return errors.New("blackhole timeout")
+		}
+		if h == fastIP.String() {
+			fastDials.Add(1)
+			time.Sleep(10 * time.Millisecond)
+		}
+		return nil
+	}
+
+	const host = "happy-eyeballs.fastnet.test"
+	out.dnsMu.Lock()
+	out.dnsCache[host] = dnsEntry{
+		ips:       []net.IP{blackholeIP, fastIP},
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	out.dnsMu.Unlock()
+
+	// 1. First Dial: ips[0] blackholes forever, ips[1] launches at 150ms and responds in 10ms -> ~160ms total!
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel1()
+	start1 := time.Now()
+	c1, err := out.Dial(ctx1, host, livePort)
+	elapsed1 := time.Since(start1)
+	if err != nil {
+		t.Fatalf("first Happy Eyeballs Dial failed: %v", err)
+	}
+	if elapsed1 < 130*time.Millisecond || elapsed1 > 320*time.Millisecond {
+		_ = c1.Close()
+		t.Fatalf("expected Happy Eyeballs race to succeed in ~150-280ms (not 2000ms), got %v", elapsed1)
+	}
+	expectEcho(t, c1, "happy-eyeballs-echo-1")
+	_ = c1.Close()
+
+	// Verify ips[1] was promoted to index 0 in dnsCache.
+	cached, ok := out.LookupCachedIPs(host)
+	if !ok || len(cached) != 2 || !cached[0].Equal(fastIP) {
+		t.Fatalf("expected %v promoted to index 0, got %v", fastIP, cached)
+	}
+
+	// 2. Second Dial: promoted ips[0] == fastIP connects directly in ~10ms (<30ms) without touching blackholeIP!
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	start2 := time.Now()
+	c2, err := out.Dial(ctx2, host, livePort)
+	elapsed2 := time.Since(start2)
+	if err != nil {
+		t.Fatalf("second Dial after promotion failed: %v", err)
+	}
+	if elapsed2 >= 30*time.Millisecond {
+		_ = c2.Close()
+		t.Fatalf("expected promoted second Dial to complete in <30ms, got %v", elapsed2)
+	}
+	if gotBH := blackholeDials.Load(); gotBH != 1 {
+		_ = c2.Close()
+		t.Fatalf("expected blackholeIP not to be dialed again after promotion, got %d dials", gotBH)
+	}
+	expectEcho(t, c2, "happy-eyeballs-echo-2")
+	_ = c2.Close()
+
+	// 3. Simultaneous two-winner race: verify late-arriving loser socket is immediately closed with zero socket leak!
+	var simAttempt atomic.Int32
+	out.d.Control = func(_, _ string, _ syscall.RawConn) error {
+		n := simAttempt.Add(1)
+		if n == 1 {
+			// Candidate 0 completes around 175ms (just after candidate 1 is launched at 150ms and completes at ~160ms).
+			time.Sleep(175 * time.Millisecond)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+		return nil
+	}
+	const simHost = "simultaneous-race.fastnet.test"
+	out.dnsMu.Lock()
+	out.dnsCache[simHost] = dnsEntry{
+		ips:       []net.IP{fastIP, fastIP},
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	out.dnsMu.Unlock()
+
+	cSim, err := out.Dial(context.Background(), simHost, livePort)
+	if err != nil {
+		t.Fatalf("simultaneous race Dial failed: %v", err)
+	}
+	expectEcho(t, cSim, "winner-socket-active")
+	// Allow candidate 0's 175ms delayed dial to finish and auto-close its losing connection.
+	time.Sleep(60 * time.Millisecond)
+	_ = cSim.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for openServerConns.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leaked := openServerConns.Load(); leaked != 0 {
+		t.Fatalf("leaked %d server TCP socket(s) after Happy Eyeballs parallel race", leaked)
+	}
+}
+
+func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
+	// Start an order-recording echo UDP server.
+	uaddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvConn, err := net.ListenUDP("udp", uaddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srvConn.Close() })
+	srvPort := srvConn.LocalAddr().(*net.UDPAddr).Port
+
+	const packetCount = 10
+	recvCh := make(chan string, packetCount+8)
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, raddr, rErr := srvConn.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			msg := string(buf[:n])
+			recvCh <- msg
+			_, _ = srvConn.WriteToUDP(buf[:n], raddr)
+		}
+	}()
+
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout: Duration{3 * time.Second},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dnsCalls atomic.Int32
+	out.lookupIP = func(ctx context.Context, _, _ string) ([]net.IP, error) {
+		dnsCalls.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
+	}
+
+	udpMgr := NewUDPManager(out, 10*time.Second)
+	t.Cleanup(func() { udpMgr.Close() })
+
+	// 1. Send 10 numbered UDP packets [0..9] back-to-back to a 30ms slow-DNS domain:
+	//    - All 10 SendPacket calls MUST return in <5ms total (zero 5ms synchronous sleep!)
+	//    - Echo UDP server MUST receive all 10 packets in strict FIFO order 0..9!
+	echoCh := make(chan string, packetCount)
+	respCb := func(_ string, _ int, resp []byte) error {
+		echoCh <- string(resp)
+		return nil
+	}
+
+	scratch := make([]byte, 16)
+	startSend := time.Now()
+	for i := 0; i < packetCount; i++ {
+		s := fmt.Sprintf("pkt-%d", i)
+		n := copy(scratch, s)
+		if err := udpMgr.SendPacket("hy2:fifo:1", "ordered30ms.fastnet.test", srvPort, scratch[:n], respCb); err != nil {
+			t.Fatalf("SendPacket %d failed: %v", i, err)
+		}
+		// Mutate caller buffer immediately to ensure async queue copies each packet safely.
+		scratch[0] = 'Z'
+	}
+	sendElapsed := time.Since(startSend)
+	if sendElapsed >= 5*time.Millisecond {
+		t.Fatalf("10 async SendPacket calls took %v (want <5ms total with zero sync sleep)", sendElapsed)
+	}
+
+	for i := 0; i < packetCount; i++ {
+		want := fmt.Sprintf("pkt-%d", i)
+		select {
+		case got := <-recvCh:
+			if got != want {
+				t.Fatalf("UDP packet arrived out of FIFO order at index %d: got %q, want %q", i, got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for packet %d at UDP server", i)
+		}
+	}
+	for i := 0; i < packetCount; i++ {
+		select {
+		case <-echoCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for echo %d", i)
+		}
+	}
+	if gotCalls := dnsCalls.Load(); gotCalls != 1 {
+		t.Fatalf("expected exactly 1 coalesced DNS lookup for 10 queued packets, got %d", gotCalls)
+	}
+	udpMgr.RemoveSession("hy2:fifo:1")
+
+	// 2. Verify TCP-tunneled UDP keys block port 443 immediately with errQUICBlockedOnTCP and zero DNS/socket allocation,
+	//    while port 53 succeeds and native UDP ("hy2:1:1", "ss:...") to port 443 succeeds!
+	dnsCalls.Store(0)
+	for _, tcpKey := range []string{"xudp:1:1", "anytls:1:1", "trojan:1", "vless:1", "socks5:127.0.0.1:5000"} {
+		err := udpMgr.SendPacket(tcpKey, "unraced-quic.fastnet.test", 443, []byte("quic-chlo"), nil)
+		if !errors.Is(err, errQUICBlockedOnTCP) {
+			t.Fatalf("key %q to port 443: expected errQUICBlockedOnTCP, got %v", tcpKey, err)
+		}
+	}
+	if dnsCalls.Load() != 0 {
+		t.Fatalf("blocked QUIC triggered %d DNS lookups (want 0)", dnsCalls.Load())
+	}
+	if udpMgr.activeSess.Load() != 0 {
+		t.Fatalf("blocked QUIC allocated %d UDP sessions (want 0)", udpMgr.activeSess.Load())
+	}
+
+	// Port 53 over TCP-tunneled keys MUST succeed.
+	for _, tcpKey := range []string{"xudp:1:1", "anytls:1:1", "trojan:1"} {
+		if err := udpMgr.SendPacket(tcpKey, "127.0.0.1", 53, []byte("dns-query"), nil); err != nil {
+			t.Fatalf("key %q to port 53 failed: %v", tcpKey, err)
+		}
+		udpMgr.RemoveSession(tcpKey)
+	}
+
+	// "hy2:1:1" and "ss:1" to port 443 MUST succeed (UDP over QUIC/native UDP is never blocked).
+	for _, udpKey := range []string{"hy2:1:1", "ss:127.0.0.1:9000"} {
+		if err := udpMgr.SendPacket(udpKey, "127.0.0.1", 443, []byte("quic-ok"), nil); err != nil {
+			t.Fatalf("native UDP key %q to port 443 should succeed, got %v", udpKey, err)
+		}
+		udpMgr.RemoveSession(udpKey)
+	}
+
+	// 3. Verify Trojan UDP associate loop survives a blocked UDP:443 packet and echoes the next UDP packet!
+	lim := testLimits()
+	th, err := newTrojanHandler(ListenerConfig{
+		Type:      "trojan",
+		Passwords: []string{"trojan-pw"},
+	}, out, NewGuard(lim), lim, udpMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trojanSrv := startServer(t, th.handle, lim)
+	tc, err := net.Dial("tcp", trojanSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+
+	sum224 := sha256.Sum224([]byte("trojan-pw"))
+	hexHash := hex.EncodeToString(sum224[:])
+	// Trojan UDP Associate handshake header (cmd = 0x03)
+	var trojanReq bytes.Buffer
+	trojanReq.WriteString(hexHash + "\r\n")
+	trojanReq.WriteByte(0x03)
+	hdrInit, _ := writeAddr(nil, "127.0.0.1", srvPort)
+	trojanReq.Write(hdrInit)
+	trojanReq.WriteString("\r\n")
+
+	// Frame 1 -> 127.0.0.1:443 (blocked QUIC over TCP; must NOT close Trojan UDP associate connection)
+	f1Addr, _ := writeAddr(nil, "127.0.0.1", 443)
+	trojanReq.Write(f1Addr)
+	_ = binary.Write(&trojanReq, binary.BigEndian, uint16(4))
+	trojanReq.WriteString("\r\nquic")
+
+	// Frame 2 -> 127.0.0.1:srvPort (must echo cleanly!)
+	wantTrojanEcho := "trojan-after-443"
+	f2Addr, _ := writeAddr(nil, "127.0.0.1", srvPort)
+	trojanReq.Write(f2Addr)
+	_ = binary.Write(&trojanReq, binary.BigEndian, uint16(len(wantTrojanEcho)))
+	trojanReq.WriteString("\r\n" + wantTrojanEcho)
+
+	if _, err := tc.Write(trojanReq.Bytes()); err != nil {
+		t.Fatalf("write trojan udp frames: %v", err)
+	}
+	_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = readAddr(tc)
+	if err != nil {
+		t.Fatalf("trojan UDP associate died after blocked UDP:443 frame: %v", err)
+	}
+	var tLen uint16
+	if err := binary.Read(tc, binary.BigEndian, &tLen); err != nil {
+		t.Fatal(err)
+	}
+	var crlf [2]byte
+	_, _ = io.ReadFull(tc, crlf[:])
+	tPay := make([]byte, tLen)
+	if _, err := io.ReadFull(tc, tPay); err != nil || string(tPay) != wantTrojanEcho {
+		t.Fatalf("trojan UDP echo mismatch: got %q, err=%v", tPay, err)
+	}
+	<-recvCh // drain server record for Frame 2
+
+	// 4. Verify SOCKS5 UDP associate loop survives a blocked UDP:443 datagram and echoes the next datagram!
+	sh := &socks5Handler{
+		out:    out,
+		guard:  NewGuard(lim),
+		lim:    lim,
+		udpMgr: udpMgr,
+	}
+	socksSrv := startServer(t, sh.handle, lim)
+	sc, err := net.Dial("tcp", socksSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	_, _ = sc.Write([]byte{5, 1, 0})
+	sRep := make([]byte, 2)
+	_, _ = io.ReadFull(sc, sRep)
+	_, _ = sc.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	uRep := make([]byte, 10)
+	if _, err := io.ReadFull(sc, uRep); err != nil || uRep[1] != 0 {
+		t.Fatalf("socks5 udp associate failed: %v, err=%v", uRep, err)
+	}
+	bndIP := net.IP(uRep[4:8]).String()
+	bndPort := int(binary.BigEndian.Uint16(uRep[8:10]))
+	socksUDPAddr, _ := net.ResolveUDPAddr("udp", hostPort(bndIP, bndPort))
+
+	cUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cUDP.Close()
+
+	// Datagram 1 -> 127.0.0.1:443 (blocked QUIC; must NOT terminate SOCKS5 UDP associate loop)
+	s5Hdr443, _ := writeAddr([]byte{0, 0, 0}, "127.0.0.1", 443)
+	_, _ = cUDP.WriteToUDP(append(s5Hdr443, []byte("quic")...), socksUDPAddr)
+
+	// Datagram 2 -> 127.0.0.1:srvPort (must echo cleanly!)
+	wantSocksEcho := "socks5-after-443"
+	s5HdrEcho, _ := writeAddr([]byte{0, 0, 0}, "127.0.0.1", srvPort)
+	_, _ = cUDP.WriteToUDP(append(s5HdrEcho, []byte(wantSocksEcho)...), socksUDPAddr)
+
+	s5Buf := make([]byte, 512)
+	_ = cUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	sn, _, err := cUDP.ReadFromUDP(s5Buf)
+	if err != nil || sn < 10 || string(s5Buf[10:sn]) != wantSocksEcho {
+		t.Fatalf("socks5 UDP echo after blocked 443 failed: n=%d got=%q err=%v", sn, s5Buf[:max(0, sn)], err)
+	}
+	<-recvCh
+}
+
+func TestConfigPhase2SchemaAndAnyTLSValidation(t *testing.T) {
+	certFile, keyFile := selfSigned(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	rawJSON := fmt.Sprintf(`{
+  "outbound": {
+    "dial_timeout": "6s",
+    "dns_servers": ["1.1.1.1", "8.8.8.8:53"]
+  },
+  "listeners": [
+    {
+      "type": "anytls",
+      "listen": "127.0.0.1:8443",
+      "tls": {"cert": %s, "key": %s},
+      "anytls": {"password": "s3cr3t-anytls", "padding_scheme": ["stop=8"]}
+    },
+    {
+      "type": "vless",
+      "listen": "127.0.0.1:443",
+      "flow": "xtls-rprx-vision",
+      "passwords": ["a5e18239-6523-446f-b258-2e06180632a7"],
+      "reality": {
+        "dest": "www.microsoft.com:443",
+        "server_names": ["www.microsoft.com"],
+        "private_key": "priv",
+        "short_ids": ["abcd"]
+      }
+    }
+  ]
+}`, strconv.Quote(certFile), strconv.Quote(keyFile))
+
+	if err := os.WriteFile(cfgPath, []byte(rawJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig failed on valid anytls + vision config: %v", err)
+	}
+	if cfg.Outbound.HappyEyeballsDelay.Duration != 150*time.Millisecond {
+		t.Fatalf("expected default HappyEyeballsDelay 150ms, got %v", cfg.Outbound.HappyEyeballsDelay.Duration)
+	}
+	if !cfg.Outbound.IsBlockQUICOnTCP() {
+		t.Fatal("expected default IsBlockQUICOnTCP() == true")
+	}
+	if cfg.Listeners[1].Flow != "xtls-rprx-vision" {
+		t.Fatalf("expected flow xtls-rprx-vision, got %q", cfg.Listeners[1].Flow)
+	}
+
+	// Reject anytls without TLS/Reality/WS, and reject anytls without password.
+	badNoTLS := &Config{Listeners: []ListenerConfig{{Type: "anytls", Listen: ":8443", Password: "pw"}}}
+	if err := badNoTLS.validate(); err == nil {
+		t.Fatal("expected anytls without tls/reality/ws to fail validate()")
+	}
+	badNoPW := &Config{Listeners: []ListenerConfig{{Type: "anytls", Listen: ":8443", TLS: &TLSConfig{Cert: certFile, Key: keyFile}}}}
+	if err := badNoPW.validate(); err == nil {
+		t.Fatal("expected anytls without password to fail validate()")
+	}
+}
