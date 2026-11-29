@@ -55,6 +55,11 @@ func safeSNI(host string) string {
 	return host
 }
 
+func escapeURIUserInfo(s string) string {
+	escaped := url.PathEscape(s)
+	return strings.NewReplacer("@", "%40", ":", "%3A").Replace(escaped)
+}
+
 // isTrustedCertForHost 检测给定证书是否为受信任权威 CA 签发（非自签名）且匹配当前域名
 func isTrustedCertForHost(certPath, host string) bool {
 	if certPath == "" || host == "" || net.ParseIP(host) != nil || host == "YOUR_SERVER_IP" {
@@ -142,10 +147,10 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 					continue
 				}
 
-				// VLESS + Reality 标准 URI（仅导出有效 REALITY 节点，不再导出无法通过 REALITY 鉴权的无效 allowInsecure TLS 重复链接）
-				link := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#mproxy-VLESS-Reality",
+				// VLESS + Reality + Vision 标准 URI（仅导出有效 REALITY 节点，不再导出无法通过 REALITY 鉴权的无效 allowInsecure TLS 重复链接）
+				link := fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#mproxy-VLESS-Reality-Vision",
 					uuid, directHost, port, sni, pubKey, sid)
-				sb.WriteString(fmt.Sprintf("[VLESS Reality 节点 (免域名强抗封锁)]\n%s\n\n", link))
+				sb.WriteString(fmt.Sprintf("[VLESS Reality Vision 节点 (免域名强抗封锁)]\n%s\n\n", link))
 				rawLinks = append(rawLinks, link)
 
 				clashProxies = append(clashProxies, map[string]any{
@@ -157,6 +162,7 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 					"network":            "tcp",
 					"tls":                true,
 					"udp":                true,
+					"flow":               "xtls-rprx-vision",
 					"servername":         sni,
 					"client-fingerprint": "chrome",
 					"reality-opts": map[string]any{
@@ -171,6 +177,7 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 					"server":      directHost,
 					"server_port": port,
 					"uuid":        uuid,
+					"flow":        "xtls-rprx-vision",
 					"tls": map[string]any{
 						"enabled":     true,
 						"server_name": sni,
@@ -273,7 +280,7 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 				singboxOutbounds = append(singboxOutbounds, sbNode)
 
 			} else if l.TLS != nil {
-				// VLESS + TLS (443 端口同时支持直连 VLESS-TLS 与 Cloudflare 443 WSS)
+				// VLESS + TLS + Vision (443 端口同时支持直连 VLESS-TLS-Vision 与 Cloudflare 443 WSS)
 				// 直连 TCP 节点采用真实公网 IPv4 (directHost) + 域名 SNI，跳过客户端 Bootstrap DNS 且不受开启 Cloudflare 橙色云影响
 				sni := safeSNI(host)
 				trusted := isTrustedCertForHost(l.TLS.Cert, host)
@@ -281,28 +288,30 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 				if trusted {
 					insecParam = ""
 				}
-				link := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls%s&sni=%s&fp=chrome&type=tcp#mproxy-VLESS-TLS",
+				link := fmt.Sprintf("vless://%s@%s:%d?encryption=none&flow=xtls-rprx-vision&security=tls%s&sni=%s&fp=chrome&type=tcp#mproxy-VLESS-TLS-Vision",
 					uuid, directHost, port, insecParam, sni)
-				sb.WriteString(fmt.Sprintf("[VLESS TLS 节点]\n%s\n\n", link))
+				sb.WriteString(fmt.Sprintf("[VLESS TLS Vision 节点 (正规证书极速抗封锁)]\n%s\n\n", link))
 				rawLinks = append(rawLinks, link)
 
-				// 额外输出 443 单端口复用的 VLESS-WSS 节点（保留域名地址，专供开启 Cloudflare 小黄云 443 端口直接使用）
+				// 额外输出 443 单端口复用的 VLESS-WSS 节点（保留域名地址，无 flow，专供开启 Cloudflare 小黄云 443 端口直接使用）
 				wssLink := fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls%s&sni=%s&fp=chrome&alpn=http%%2F1.1&type=ws&host=%s&path=%s#mproxy-VLESS-WSS-443",
 					uuid, host, port, insecParam, sni, sni, url.QueryEscape("/vless-ws?ed=2048"))
 				sb.WriteString(fmt.Sprintf("[VLESS WSS 443 节点 (支持开启 Cloudflare 橙色云)]\n%s\n\n", wssLink))
 				rawLinks = append(rawLinks, wssLink)
 
 				clashProxies = append(clashProxies, map[string]any{
-					"name":             fmt.Sprintf("VLESS-TLS-%d", i+1),
-					"type":             "vless",
-					"server":           directHost,
-					"port":             port,
-					"uuid":             uuid,
-					"network":          "tcp",
-					"tls":              true,
-					"udp":              true,
-					"servername":       sni,
-					"skip-cert-verify": !trusted,
+					"name":               fmt.Sprintf("VLESS-TLS-%d", i+1),
+					"type":               "vless",
+					"server":             directHost,
+					"port":               port,
+					"uuid":               uuid,
+					"network":            "tcp",
+					"tls":                true,
+					"udp":                true,
+					"flow":               "xtls-rprx-vision",
+					"servername":         sni,
+					"client-fingerprint": "chrome",
+					"skip-cert-verify":   !trusted,
 				})
 
 				singboxOutbounds = append(singboxOutbounds, map[string]any{
@@ -311,10 +320,136 @@ func GenerateClientConfigs(cfg *Config, opt ExportOptions) string {
 					"server":      directHost,
 					"server_port": port,
 					"uuid":        uuid,
+					"flow":        "xtls-rprx-vision",
 					"tls": map[string]any{
 						"enabled":     true,
 						"server_name": sni,
 						"insecure":    !trusted,
+						"utls": map[string]any{
+							"enabled":     true,
+							"fingerprint": "chrome",
+						},
+					},
+				})
+			}
+
+		case "anytls":
+			pw := extractAnyTLSPrimaryPassword(l)
+			if pw == "" {
+				pw = "CHANGE_ME"
+			}
+			if l.Reality != nil {
+				sni := "www.microsoft.com"
+				if len(l.Reality.ServerNames) > 0 {
+					sni = l.Reality.ServerNames[0]
+				}
+				sid := ""
+				if len(l.Reality.ShortIDs) > 0 {
+					sid = l.Reality.ShortIDs[0]
+				}
+				pubKey := strings.TrimSpace(l.Reality.PublicKey)
+				if pubKey == "" && strings.TrimSpace(l.Reality.PrivateKey) != "" {
+					if rawPriv, err := decodeRealityKey(l.Reality.PrivateKey); err == nil {
+						if privKey, err := ecdh.X25519().NewPrivateKey(rawPriv); err == nil {
+							pubKey = base64.RawURLEncoding.EncodeToString(privKey.PublicKey().Bytes())
+						}
+					}
+				}
+				if pubKey == "" {
+					sb.WriteString(fmt.Sprintf("[AnyTLS Reality 节点 #%d 已跳过: 未配置有效的 reality.public_key / reality.private_key]\n\n", i+1))
+					continue
+				}
+
+				link := fmt.Sprintf("anytls://%s@%s:%d?security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s#mproxy-AnyTLS-Reality",
+					escapeURIUserInfo(pw), directHost, port, sni, pubKey, sid)
+				sb.WriteString(fmt.Sprintf("[AnyTLS Reality 节点 (0-RTT 多路复用强抗封锁)]\n%s\n\n", link))
+				rawLinks = append(rawLinks, link)
+
+				clashProxies = append(clashProxies, map[string]any{
+					"name":                        fmt.Sprintf("AnyTLS-Reality-%d", i+1),
+					"type":                        "anytls",
+					"server":                      directHost,
+					"port":                        port,
+					"password":                    pw,
+					"udp":                         true,
+					"sni":                         sni,
+					"client-fingerprint":          "chrome",
+					"idle-session-check-interval": 30,
+					"idle-session-timeout":        30,
+					"min-idle-session":            2,
+					"reality-opts": map[string]any{
+						"public-key": pubKey,
+						"short-id":   sid,
+					},
+				})
+
+				singboxOutbounds = append(singboxOutbounds, map[string]any{
+					"type":                        "anytls",
+					"tag":                         fmt.Sprintf("anytls-reality-%d", i+1),
+					"server":                      directHost,
+					"server_port":                 port,
+					"password":                    pw,
+					"idle_session_check_interval": "30s",
+					"idle_session_timeout":        "30s",
+					"min_idle_session":            2,
+					"tls": map[string]any{
+						"enabled":     true,
+						"server_name": sni,
+						"utls": map[string]any{
+							"enabled":     true,
+							"fingerprint": "chrome",
+						},
+						"reality": map[string]any{
+							"enabled":    true,
+							"public_key": pubKey,
+							"short_id":   sid,
+						},
+					},
+				})
+			} else if l.TLS != nil {
+				sni := safeSNI(host)
+				trusted := isTrustedCertForHost(l.TLS.Cert, host)
+				insecVal := 1
+				if trusted {
+					insecVal = 0
+				}
+				link := fmt.Sprintf("anytls://%s@%s:%d?sni=%s&fp=chrome&insecure=%d#mproxy-AnyTLS",
+					escapeURIUserInfo(pw), directHost, port, sni, insecVal)
+				sb.WriteString(fmt.Sprintf("[AnyTLS 节点 (0-RTT 多路复用抗封锁)]\n%s\n\n", link))
+				rawLinks = append(rawLinks, link)
+
+				clashProxies = append(clashProxies, map[string]any{
+					"name":                        fmt.Sprintf("AnyTLS-Node-%d", i+1),
+					"type":                        "anytls",
+					"server":                      directHost,
+					"port":                        port,
+					"password":                    pw,
+					"udp":                         true,
+					"sni":                         sni,
+					"client-fingerprint":          "chrome",
+					"skip-cert-verify":            !trusted,
+					"idle-session-check-interval": 30,
+					"idle-session-timeout":        30,
+					"min-idle-session":            2,
+				})
+
+				singboxOutbounds = append(singboxOutbounds, map[string]any{
+					"type":                        "anytls",
+					"tag":                         fmt.Sprintf("anytls-node-%d", i+1),
+					"server":                      directHost,
+					"server_port":                 port,
+					"password":                    pw,
+					"idle_session_check_interval": "30s",
+					"idle_session_timeout":        "30s",
+					"min_idle_session":            2,
+					"tls": map[string]any{
+						"enabled":     true,
+						"server_name": sni,
+						"insecure":    !trusted,
+						"utls": map[string]any{
+							"enabled":     true,
+							"fingerprint": "chrome",
+						},
 					},
 				})
 			}

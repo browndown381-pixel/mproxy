@@ -214,6 +214,13 @@ func run(ctx context.Context, cfg *Config) error {
 				return fmt.Errorf("vless %s: %w", lc.Listen, err)
 			}
 			coreHandler = vh.handle
+
+		case "anytls":
+			ah, err := newAnyTLSHandler(lc, out, guard, cfg.Limits, udpMgr)
+			if err != nil {
+				return fmt.Errorf("anytls %s: %w", lc.Listen, err)
+			}
+			coreHandler = ah.handle
 		}
 
 		// 传输层中介包装：如果配置了 WebSocket（例如 Cloudflare CDN 代理中转或直连 WSS）
@@ -249,15 +256,19 @@ func run(ctx context.Context, cfg *Config) error {
 				return fmt.Errorf("%s reality %s: %w", lc.Type, lc.Listen, err)
 			}
 			h = rh.handle
-		} else if lc.TLS != nil && (lc.Type == "vless" || (lc.Transport != nil && lc.Transport.Type == "ws")) {
+		} else if lc.TLS != nil && (lc.Type == "vless" || lc.Type == "anytls" || (lc.Transport != nil && lc.Transport.Type == "ws")) {
 			cl, err := newCertLoader(lc.TLS.Cert, lc.TLS.Key)
 			if err != nil {
 				return fmt.Errorf("%s tls %s: %w", lc.Type, lc.Listen, err)
 			}
+			nextProtos := []string{"http/1.1"}
+			if lc.Type == "anytls" && (lc.Transport == nil || lc.Transport.Type != "ws") {
+				nextProtos = []string{"h2", "http/1.1"}
+			}
 			tlsCfg := &tls.Config{
 				GetCertificate: cl.get,
 				MinVersion:     tls.VersionTLS12,
-				NextProtos:     []string{"http/1.1"},
+				NextProtos:     nextProtos,
 				CipherSuites: []uint16{
 					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 					tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -357,7 +368,7 @@ func run(ctx context.Context, cfg *Config) error {
 				}
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = w.Write([]byte(GenerateClientConfigs(cfg, ExportOptions{PublicHost: pubHost})))
+			_, _ = w.Write([]byte(GenerateClientConfigs(cfg, ExportOptions{PublicHost: pubHost, PublicIP: r.URL.Query().Get("ip")})))
 		})
 		ms = &http.Server{Addr: cfg.MetricsListen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
