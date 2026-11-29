@@ -749,3 +749,308 @@ func TestConfigPhase2SchemaAndAnyTLSValidation(t *testing.T) {
 		t.Fatal("expected anytls without password to fail validate()")
 	}
 }
+
+func TestHedgedDNSDefaultModePreservesLocalityAndDemotesFailedIP(t *testing.T) {
+	if dnsCacheTTL != 10*time.Minute {
+		t.Fatalf("expected dnsCacheTTL=10m, got %v", dnsCacheTTL)
+	}
+	if dnsCacheSWRWindow != 30*time.Minute {
+		t.Fatalf("expected dnsCacheSWRWindow=30m, got %v", dnsCacheSWRWindow)
+	}
+
+	sysDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extDNS, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = sysDNS.Close()
+		t.Fatal(err)
+	}
+	stopDNS := make(chan struct{})
+	t.Cleanup(func() {
+		close(stopDNS)
+		_ = sysDNS.Close()
+		_ = extDNS.Close()
+	})
+
+	localEdgeIP := net.IPv4(93, 184, 216, 10)
+	slowSysIP := net.IPv4(93, 184, 216, 11)
+	extFallbackIP := net.IPv4(93, 184, 216, 99)
+
+	var sysQueries, extQueries atomic.Int32
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, raddr, rerr := sysDNS.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			sysQueries.Add(1)
+			go func(q []byte, dst *net.UDPAddr) {
+				qname, _, _ := buildTestDNSReply(q, nil, nil)
+				switch strings.TrimSuffix(qname, ".") {
+				case "fast-local.hedged.test":
+					select {
+					case <-stopDNS:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
+					_, _, reply := buildTestDNSReply(q, localEdgeIP, nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				case "slow-local.hedged.test":
+					select {
+					case <-stopDNS:
+						return
+					case <-time.After(110 * time.Millisecond):
+					}
+					_, _, reply := buildTestDNSReply(q, slowSysIP, nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				case "fail-local.hedged.test":
+					select {
+					case <-stopDNS:
+						return
+					case <-time.After(2 * time.Millisecond):
+					}
+					// RCODE=2 (SERVFAIL) -> non-definitive failure, triggers immediate external hedge!
+					_, _, reply := buildTestDNSReplyWithRCode(q, 2, nil, nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				default:
+					_, _, reply := buildTestDNSReplyWithRCode(q, 3, nil, nil)
+					if reply != nil {
+						_, _ = sysDNS.WriteToUDP(reply, dst)
+					}
+				}
+			}(pkt, raddr)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, raddr, rerr := extDNS.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			extQueries.Add(1)
+			go func(q []byte, dst *net.UDPAddr) {
+				select {
+				case <-stopDNS:
+					return
+				case <-time.After(3 * time.Millisecond):
+				}
+				_, _, reply := buildTestDNSReply(q, extFallbackIP, nil)
+				if reply != nil {
+					_, _ = extDNS.WriteToUDP(reply, dst)
+				}
+			}(pkt, raddr)
+		}
+	}()
+
+	// Default production mode: DNSServers omitted -> customDNSConfigured == false.
+	out, err := NewOutbound(OutboundConfig{
+		DialTimeout:  Duration{3 * time.Second},
+		BlockPrivate: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.customDNSConfigured {
+		t.Fatal("expected customDNSConfigured == false when DNSServers is empty")
+	}
+	extAddr := extDNS.LocalAddr().String()
+	extRes := &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(extAddr, nil),
+	}
+	out.sysResolver = &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(sysDNS.LocalAddr().String(), nil),
+	}
+	out.dnsServers = []string{extAddr, extAddr}
+	out.dnsResolvers = []*net.Resolver{extRes, extRes}
+	out.hasIPv6 = false
+
+	// 1) Fast (<5ms) sysResolver resolves immediately with ZERO queries sent to external resolvers!
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel1()
+	start1 := time.Now()
+	ips1, err := out.ResolveTarget(ctx1, "fast-local.hedged.test")
+	elapsed1 := time.Since(start1)
+	if err != nil {
+		t.Fatalf("fast hedged ResolveTarget failed: %v", err)
+	}
+	if len(ips1) != 1 || !ips1[0].Equal(localEdgeIP) {
+		t.Fatalf("expected local edge IP %v, got %v", localEdgeIP, ips1)
+	}
+	if elapsed1 >= 35*time.Millisecond {
+		t.Fatalf("expected fast sysResolver (<5ms) to return well under 35ms, got %v", elapsed1)
+	}
+	// Sleep past 35ms hedge window to confirm hedgeTimer was cleanly stopped without firing externals.
+	time.Sleep(50 * time.Millisecond)
+	if gotExt := extQueries.Load(); gotExt != 0 {
+		t.Fatalf("expected 0 external DNS queries when sysResolver responds in <5ms, got %d", gotExt)
+	}
+
+	// 2) Slow (110ms) sysResolver triggers external resolvers after ~35ms hedge delay and resolves promptly!
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	start2 := time.Now()
+	ips2, err := out.ResolveTarget(ctx2, "slow-local.hedged.test")
+	elapsed2 := time.Since(start2)
+	if err != nil {
+		t.Fatalf("slow hedged ResolveTarget failed: %v", err)
+	}
+	if len(ips2) != 1 || !ips2[0].Equal(extFallbackIP) {
+		t.Fatalf("expected external hedged IP %v when sysResolver stalls 110ms, got %v", extFallbackIP, ips2)
+	}
+	if elapsed2 < 25*time.Millisecond || elapsed2 >= 95*time.Millisecond {
+		t.Fatalf("expected ~35-85ms hedged failover (faster than 110ms sysResolver), got %v", elapsed2)
+	}
+	if extQueries.Load() == 0 {
+		t.Fatal("expected external DNS queries to fire after 35ms hedge timer")
+	}
+
+	// 3) Failing sysResolver (SERVFAIL in 2ms) launches external resolvers immediately without waiting 35ms!
+	extQueries.Store(0)
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel3()
+	start3 := time.Now()
+	ips3, err := out.ResolveTarget(ctx3, "fail-local.hedged.test")
+	elapsed3 := time.Since(start3)
+	if err != nil {
+		t.Fatalf("failing sysResolver failover failed: %v", err)
+	}
+	if len(ips3) != 1 || !ips3[0].Equal(extFallbackIP) {
+		t.Fatalf("expected external fallback IP %v on sysResolver SERVFAIL, got %v", extFallbackIP, ips3)
+	}
+	if elapsed3 >= 80*time.Millisecond {
+		t.Fatalf("expected immediate external failover (<80ms) on sysResolver error, got %v", elapsed3)
+	}
+	if extQueries.Load() == 0 {
+		t.Fatal("expected external DNS queries on sysResolver error")
+	}
+
+	// 4) Verify demoteCachedIP moves failed IP to tail immutably while keeping surviving candidates cached.
+	ipA := net.IPv4(127, 0, 0, 2)
+	ipB := net.IPv4(127, 0, 0, 1)
+	ipC := net.IPv4(127, 0, 0, 3)
+	orig := []net.IP{ipA, ipB, ipC}
+	const demoteHost = "demote.hedged.test"
+	outDial, err := NewOutbound(OutboundConfig{DialTimeout: Duration{2 * time.Second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDial.dnsMu.Lock()
+	outDial.dnsCache[demoteHost] = dnsEntry{
+		ips:       orig,
+		expiresAt: time.Now().Add(dnsCacheTTL),
+	}
+	outDial.dnsMu.Unlock()
+
+	outDial.demoteCachedIP(demoteHost, ipA)
+	if !orig[0].Equal(ipA) || !orig[1].Equal(ipB) || !orig[2].Equal(ipC) {
+		t.Fatalf("demoteCachedIP mutated original slice in place: %v", orig)
+	}
+	afterDemote, ok := outDial.LookupCachedIPs(demoteHost)
+	if !ok || len(afterDemote) != 3 || !afterDemote[0].Equal(ipB) || !afterDemote[1].Equal(ipC) || !afterDemote[2].Equal(ipA) {
+		t.Fatalf("unexpected order after demoteCachedIP: got %v, want [%v %v %v]", afterDemote, ipB, ipC, ipA)
+	}
+}
+
+type halfCloseGraceTestConn struct {
+	*net.TCPConn
+	grace time.Duration
+}
+
+func (c *halfCloseGraceTestConn) HalfCloseGrace() time.Duration {
+	return c.grace
+}
+
+func TestRelayHonorsHalfCloseGraceAndVisionUnwrap(t *testing.T) {
+	// 1) Verify clampFallbackIdleTimeout caps long/zero timeouts to 30s while keeping shorter timeouts intact.
+	if got := clampFallbackIdleTimeout(5 * time.Minute); got != 30*time.Second {
+		t.Fatalf("expected 5m fallback idle clamped to 30s, got %v", got)
+	}
+	if got := clampFallbackIdleTimeout(0); got != 30*time.Second {
+		t.Fatalf("expected 0 fallback idle clamped to 30s, got %v", got)
+	}
+	if got := clampFallbackIdleTimeout(250 * time.Millisecond); got != 250*time.Millisecond {
+		t.Fatalf("expected 250ms fallback idle preserved, got %v", got)
+	}
+
+	// 2) Verify connHalfCloseGrace & enableTCPNoDelay unwrap *bufConn -> *visionConn -> *wsConn -> *ssConn -> *net.TCPConn.
+	clientSide, proxyClientRaw := tcpPair(t)
+	proxyUpRaw, serverSide := tcpPair(t)
+	defer clientSide.Close()
+	defer serverSide.Close()
+
+	hcConn := &halfCloseGraceTestConn{
+		TCPConn: proxyClientRaw,
+		grace:   80 * time.Millisecond,
+	}
+	nested := &bufConn{
+		Conn: &visionConn{
+			Conn:       &wsConn{Conn: &ssConn{Conn: hcConn}},
+			rawNetConn: proxyClientRaw,
+		},
+		r: acquireReader(hcConn),
+	}
+	defer releaseReader(nested.r)
+
+	if gotGrace := connHalfCloseGrace(nested); gotGrace != 80*time.Millisecond {
+		t.Fatalf("connHalfCloseGrace failed to unwrap nested wrappers: got %v, want 80ms", gotGrace)
+	}
+	// Verify enableTCPNoDelay traverses *visionConn (including rawNetConn) without panicking or skipping *net.TCPConn.
+	vcWrap := &visionConn{
+		Conn:       &bufConn{Conn: proxyClientRaw, r: acquireReader(proxyClientRaw)},
+		rawNetConn: proxyUpRaw,
+	}
+	enableTCPNoDelay(vcWrap)
+
+	// 3) Verify relay() honors HalfCloseGrace (80ms) even when idle is 30s (where default closeGrace=20s, poll=15s)!
+	hcStream := &halfCloseGraceTestConn{
+		TCPConn: proxyClientRaw,
+		grace:   80 * time.Millisecond,
+	}
+	relayDone := make(chan struct{})
+	startRelay := time.Now()
+	go func() {
+		relay(&bufConn{Conn: hcStream, r: acquireReader(hcStream)}, proxyUpRaw, 30*time.Second)
+		close(relayDone)
+	}()
+
+	const msg = "mux-halfclose-fast-release"
+	if _, err := clientSide.Write([]byte(msg)); err != nil {
+		t.Fatalf("clientSide write failed: %v", err)
+	}
+	if err := clientSide.CloseWrite(); err != nil {
+		t.Fatalf("clientSide CloseWrite failed: %v", err)
+	}
+
+	gotBuf := make([]byte, len(msg))
+	_ = serverSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(serverSide, gotBuf); err != nil || string(gotBuf) != msg {
+		t.Fatalf("serverSide ReadFull mismatch: got %q, err=%v", gotBuf, err)
+	}
+	// Intentionally keep serverSide open (never CloseWrite / never send bytes) to simulate a half-open upstream!
+	select {
+	case <-relayDone:
+		elapsed := time.Since(startRelay)
+		if elapsed >= 800*time.Millisecond {
+			t.Fatalf("relay took %v after client EOF; expected ~80ms HalfCloseGrace (<800ms)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay ignored HalfCloseGrace() and hung waiting for 15s/20s default grace")
+	}
+}
+

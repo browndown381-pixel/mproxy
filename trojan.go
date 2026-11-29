@@ -261,5 +261,5 @@ func (h *trojanHandler) doFallback(ctx context.Context, raw net.Conn, tc net.Con
 		_, _ = fb.Write(hdr)
 	}
 	_ = tc.SetDeadline(time.Time{})
-	relay(&bufConn{Conn: tc, r: br}, fb, h.lim.IdleTimeout.Duration)
+	relay(&bufConn{Conn: tc, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 }

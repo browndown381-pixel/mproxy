@@ -11,9 +11,9 @@ PURPLE='\033[0;35m'
 CYAN='\033[0;36m'
 PLAIN='\033[0m'
 
-CONFIG_FILE="/etc/mproxy/config.json"
-BIN_CORE="/usr/local/bin/mproxy-core"
-SERVICE_NAME="mproxy"
+CONFIG_FILE="${CONFIG_FILE:-/etc/mproxy/config.json}"
+BIN_CORE="${BIN_CORE:-/usr/local/bin/mproxy-core}"
+SERVICE_NAME="${SERVICE_NAME:-mproxy}"
 GITHUB_REPO="${GITHUB_REPO:-"browndown381-pixel/mproxy"}"
 
 # 如果带有参数，且首个参数以 - 开头 (如 -c config.json)，直接透传给核心程序
@@ -129,6 +129,27 @@ if not isinstance(cfg, dict):
     sys.exit(1)
 
 changed = False
+
+def to_int(val, default=0):
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+limits = cfg.get("limits")
+if not isinstance(limits, dict):
+    limits = {}
+    cfg["limits"] = limits
+    changed = True
+
+if to_int(limits.get("max_conns"), 0) < 20000:
+    limits["max_conns"] = 20000
+    changed = True
+if to_int(limits.get("max_conns_per_ip"), 0) < 512:
+    limits["max_conns_per_ip"] = 512
+    changed = True
 
 outbound = cfg.get("outbound")
 if not isinstance(outbound, dict):
@@ -319,6 +340,7 @@ upgrade_config() {
     if ! migrate_config_file "$CONFIG_FILE" "$BIN_CORE"; then
         return 1
     fi
+    enable_bbr >/dev/null 2>&1 || true
     ensure_firewall_ports
     if ! "$BIN_CORE" -t -c "$CONFIG_FILE"; then
         echo -e "${RED}[错误] 配置文件校验失败，已中止重启！${PLAIN}"
@@ -368,6 +390,136 @@ restart_service() {
     else
         echo -e "${RED}[失败] 重启失败，请检查配置或日志！${PLAIN}"
     fi
+}
+
+# 查看实时健康与指标统计 (mproxy stats)
+view_stats() {
+    if [[ -f "$CONFIG_FILE" && ! -r "$CONFIG_FILE" ]]; then
+        check_root
+    fi
+    echo -e "=================================================================="
+    echo -e "          ${CYAN}mproxy 实时运行健康与连接统计 (mproxy stats)${PLAIN}"
+    echo -e "=================================================================="
+    echo -e " 服务状态: $(get_status)  |  拥塞控制: $(get_bbr_status)"
+    echo -e "------------------------------------------------------------------"
+
+    local metrics_listen=""
+    local sub_token=""
+    local py_bin=""
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        py_bin="python3"
+    elif command -v python >/dev/null 2>&1 && python -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        py_bin="python"
+    fi
+
+    if [[ -r "$CONFIG_FILE" ]]; then
+        if [[ -n "$py_bin" ]]; then
+            local parsed_cfg
+            parsed_cfg=$("$py_bin" - "$CONFIG_FILE" 2>/dev/null << 'PYEOF' || true
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+ml = str(cfg.get("metrics_listen", "") or "").strip()
+tok = str(cfg.get("sub_token", "") or "").strip()
+print(ml)
+print(tok)
+PYEOF
+)
+            metrics_listen=$(printf '%s\n' "$parsed_cfg" | sed -n '1p')
+            sub_token=$(printf '%s\n' "$parsed_cfg" | sed -n '2p')
+        else
+            metrics_listen=$(sed -n 's/.*"metrics_listen"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)
+            sub_token=$(sed -n 's/.*"sub_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1)
+        fi
+    fi
+
+    echo -e " ${CYAN}[1] 核心代理指标 (/metrics)${PLAIN}"
+    if [[ -z "$metrics_listen" ]]; then
+        echo -e "  ${YELLOW}未在 ${CONFIG_FILE} 中启用 metrics_listen（默认推荐 127.0.0.1:9090）${PLAIN}"
+    else
+        local target_addr="$metrics_listen"
+        if [[ "$target_addr" == :* ]]; then
+            target_addr="127.0.0.1${target_addr}"
+        elif [[ "$target_addr" == 0.0.0.0:* ]]; then
+            target_addr="127.0.0.1:${target_addr#0.0.0.0:}"
+        elif [[ "$target_addr" == "[::]:"* ]]; then
+            target_addr="[::1]:${target_addr#\[::\]:}"
+        fi
+
+        local curl_args=(-fsS --max-time 3)
+        if [[ -n "$sub_token" ]]; then
+            curl_args+=(-H "X-Sub-Token: ${sub_token}")
+        fi
+        local metrics_json=""
+        metrics_json=$(curl "${curl_args[@]}" "http://${target_addr}/metrics" 2>/dev/null || true)
+
+        if [[ -z "$metrics_json" ]]; then
+            echo -e "  ${RED}无法访问 http://${target_addr}/metrics（请确认 mproxy 正在运行）${PLAIN}"
+        elif [[ -n "$py_bin" ]]; then
+            "$py_bin" - "$metrics_json" << 'PYEOF'
+import json
+import sys
+
+m = json.loads(sys.argv[1])
+active = int(m.get("active", 0))
+total = int(m.get("total", 0))
+rejected = int(m.get("rejected", 0))
+banned = int(m.get("banned_drops", m.get("banned", 0)))
+auth_fail = int(m.get("auth_fail", 0))
+udp_sessions = int(m.get("udp_sessions", 0))
+bytes_up = int(m.get("bytes_up", 0))
+bytes_down = int(m.get("bytes_down", 0))
+
+def fmt_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024.0 or unit == "TiB":
+            return f"{n:.2f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.2f} TiB"
+
+print(f"  active       (当前活跃连接): {active}")
+print(f"  total        (累计处理连接): {total}")
+print(f"  rejected     (超限拒绝次数): {rejected}")
+print(f"  banned       (拉黑丢弃/鉴权失败): {banned} (auth_fail={auth_fail})")
+print(f"  udp_sessions (活跃UDP会话) : {udp_sessions}")
+print(f"  traffic      (累计上下行)  : UP {fmt_bytes(bytes_up)} / DOWN {fmt_bytes(bytes_down)}")
+PYEOF
+        else
+            local v_active v_total v_rejected v_banned v_udp
+            v_active=$(printf '%s' "$metrics_json" | grep -oE '"active":[0-9]+' | cut -d: -f2)
+            v_total=$(printf '%s' "$metrics_json" | grep -oE '"total":[0-9]+' | cut -d: -f2)
+            v_rejected=$(printf '%s' "$metrics_json" | grep -oE '"rejected":[0-9]+' | cut -d: -f2)
+            v_banned=$(printf '%s' "$metrics_json" | grep -oE '"banned_drops":[0-9]+' | cut -d: -f2)
+            v_udp=$(printf '%s' "$metrics_json" | grep -oE '"udp_sessions":[0-9]+' | cut -d: -f2)
+            echo "  active       (当前活跃连接): ${v_active:-0}"
+            echo "  total        (累计处理连接): ${v_total:-0}"
+            echo "  rejected     (超限拒绝次数): ${v_rejected:-0}"
+            echo "  banned       (拉黑丢弃次数): ${v_banned:-0}"
+            echo "  udp_sessions (活跃UDP会话) : ${v_udp:-0}"
+        fi
+    fi
+
+    echo -e "------------------------------------------------------------------"
+    echo -e " ${CYAN}[2] 进程内存与 CPU 占用 (ps -o rss,pcpu -C mproxy-core)${PLAIN}"
+    if ps -o rss,pcpu -C mproxy-core >/dev/null 2>&1; then
+        ps -o pid,rss,pcpu,etime,comm -C mproxy-core | awk '
+            NR==1 { printf "  %-8s %-14s %-8s %-12s %s\n", "PID", "RSS(MiB)", "%CPU", "ELAPSED", "COMMAND"; next }
+            { printf "  %-8s %-14s %-8s %-12s %s\n", $1, sprintf("%.1f MiB (%sK)", $2/1024, $2), $3"%", $4, $5 }
+        '
+    else
+        echo -e "  ${YELLOW}未检测到运行中的 mproxy-core 进程${PLAIN}"
+    fi
+
+    echo -e "------------------------------------------------------------------"
+    echo -e " ${CYAN}[3] 内核套接字状态汇总 (ss -s)${PLAIN}"
+    if command -v ss >/dev/null 2>&1; then
+        ss -s | sed 's/^/  /'
+    else
+        echo -e "  ${YELLOW}当前系统未安装 ss (iproute2) 工具${PLAIN}"
+    fi
+    echo -e "=================================================================="
 }
 
 # 查看实时日志
@@ -500,6 +652,10 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 3
 net.ipv4.ip_local_port_range = 10240 65535
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
@@ -510,6 +666,10 @@ net.ipv4.tcp_wmem = 4096 131072 16777216
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_tcp_timeout_established = 1800
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 15
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
@@ -647,10 +807,11 @@ update_mproxy() {
         mv -f "$tmp_sh" /usr/local/bin/mproxy
     fi
 
-    # 自动无损升级现有配置（补充 AnyTLS / Reality-Vision / Happy Eyeballs 特性）并放行防火墙端口
+    # 自动无损升级现有配置（补充 AnyTLS / Reality-Vision / Happy Eyeballs 特性）、刷新内核调优并放行防火墙端口
     if [[ -f "$CONFIG_FILE" ]]; then
         migrate_config_file "$CONFIG_FILE" "$BIN_CORE" || true
     fi
+    enable_bbr >/dev/null 2>&1 || true
     ensure_firewall_ports
 
     if [[ -f "$CONFIG_FILE" ]] && ! "$BIN_CORE" -t -c "$CONFIG_FILE"; then
@@ -704,6 +865,10 @@ case "$1" in
     status)
         echo -e "mproxy 状态: $(get_status)"
         echo -e "BBR 状态  : $(get_bbr_status)"
+        exit 0
+        ;;
+    stats|metrics)
+        view_stats
         exit 0
         ;;
     log|logs)
@@ -772,11 +937,12 @@ show_menu() {
     echo -e " ${GREEN}10.${PLAIN} 一键开启与优化 BBR 内核加速"
     echo -e " ${GREEN}11.${PLAIN} 一键在线更新 mproxy 至最新版本 (mproxy update)"
     echo -e " ${GREEN}12.${PLAIN} 无损升级现有配置并注入新协议 (mproxy upgrade-config)"
-    echo -e " ${RED}13.${PLAIN} 彻底卸载 mproxy"
+    echo -e " ${GREEN}13.${PLAIN} 查看实时连接与内核健康指标 (mproxy stats)"
+    echo -e " ${RED}14.${PLAIN} 彻底卸载 mproxy"
     echo -e "------------------------------------------------------------------"
     echo -e " ${CYAN}0.${PLAIN} 退出管理面板"
     echo -e "=================================================================="
-    echo -e "请输入选项 [0-13]: \c"
+    echo -e "请输入选项 [0-14]: \c"
     read -r num
 
     case "$num" in
@@ -792,7 +958,8 @@ show_menu() {
         10) enable_bbr ;;
         11) update_mproxy ;;
         12) upgrade_config ;;
-        13) uninstall_mproxy ;;
+        13) view_stats ;;
+        14) uninstall_mproxy ;;
         0) exit 0 ;;
         *) echo -e "${RED}[错误] 无效选项！${PLAIN}" ;;
     esac

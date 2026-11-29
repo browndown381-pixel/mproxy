@@ -151,7 +151,7 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 					}
 					_ = c.SetDeadline(time.Time{})
 					_ = fb.SetDeadline(time.Time{})
-					relay(&bufConn{Conn: c, r: br}, fb, h.lim.IdleTimeout.Duration)
+					relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 					return
 				}
 			}
@@ -162,7 +162,7 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 			d := net.Dialer{Timeout: 3 * time.Second}
 			if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
 				_ = c.SetDeadline(time.Time{})
-				relay(&bufConn{Conn: c, r: br}, fb, h.lim.IdleTimeout.Duration)
+				relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 				return
 			}
 		}
@@ -205,7 +205,7 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 				}
 				_ = fb.SetWriteDeadline(time.Time{})
 				_ = c.SetDeadline(time.Time{})
-				relay(&bufConn{Conn: c, r: br}, fb, h.lim.IdleTimeout.Duration)
+				relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 			}
 		}
 		return

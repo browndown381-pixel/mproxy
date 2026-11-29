@@ -58,6 +58,28 @@ if not isinstance(cfg, dict):
 
 changed = False
 
+def to_int(val, default=0):
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+# 0. 确保 limits 连接并发上限充足，防止旧版低配参数在高并发复用下提前触顶拒绝
+limits = cfg.get("limits")
+if not isinstance(limits, dict):
+    limits = {}
+    cfg["limits"] = limits
+    changed = True
+
+if to_int(limits.get("max_conns"), 0) < 20000:
+    limits["max_conns"] = 20000
+    changed = True
+if to_int(limits.get("max_conns_per_ip"), 0) < 512:
+    limits["max_conns_per_ip"] = 512
+    changed = True
+
 # 1. 确保 outbound 包含 Happy Eyeballs v2 并发拨号与 TCP 隧道 QUIC 快速阻断参数
 outbound = cfg.get("outbound")
 if not isinstance(outbound, dict):
@@ -547,6 +569,10 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 3
 net.ipv4.ip_local_port_range = 10240 65535
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
@@ -557,6 +583,10 @@ net.ipv4.tcp_wmem = 4096 131072 16777216
 net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.netfilter.nf_conntrack_max = 262144
+net.netfilter.nf_conntrack_tcp_timeout_established = 1800
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 15
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 EOF
@@ -668,6 +698,7 @@ if systemctl is-active --quiet mproxy; then
     echo -e "  配置文件路径: ${YELLOW}/etc/mproxy/config.json${PLAIN}"
     echo -e "  内存上限配置: ${YELLOW}/etc/mproxy/env${PLAIN} (当前 GOMEMLIMIT=${ACTIVE_MEM_LIMIT})"
     echo -e "  配置无损升级: ${CYAN}sudo mproxy upgrade-config${PLAIN}"
+    echo -e "  健康指标诊断: ${CYAN}sudo mproxy stats${PLAIN}"
     echo -e "  服务状态查询: ${CYAN}systemctl status mproxy${PLAIN}"
     echo -e "  实时日志查看: ${CYAN}journalctl -u mproxy -f${PLAIN}"
     echo -e "------------------------------------------------------------------"

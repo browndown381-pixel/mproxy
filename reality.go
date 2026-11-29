@@ -578,5 +578,5 @@ func (h *realityHandler) fallbackToDest(ctx context.Context, c net.Conn, br *buf
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
-	relay(&bufConn{Conn: c, r: br}, target, h.lim.IdleTimeout.Duration)
+	relay(&bufConn{Conn: c, r: br}, target, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 }

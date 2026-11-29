@@ -270,12 +270,20 @@ var bootDefaultResolver = net.DefaultResolver
 
 const (
 	maxDNSCacheEntries       = 4096
-	dnsCacheTTL              = 2 * time.Minute
-	dnsCacheSWRWindow        = 2 * time.Minute
+	dnsCacheTTL              = 10 * time.Minute
+	dnsCacheSWRWindow        = 30 * time.Minute
+	dnsExternalHedgeDelay    = 35 * time.Millisecond
 	dnsLookupTimeout         = 4 * time.Second
 	defaultHappyEyeballsWait = 150 * time.Millisecond
 	maxHappyEyeballsIPs      = 4
 )
+
+func clampFallbackIdleTimeout(idle time.Duration) time.Duration {
+	if idle <= 0 || idle > 30*time.Second {
+		return 30 * time.Second
+	}
+	return idle
+}
 
 type dnsEntry struct {
 	ips        []net.IP
@@ -297,6 +305,7 @@ type Outbound struct {
 	hasIPv6             bool
 	dnsServers          []string
 	dnsResolvers        []*net.Resolver
+	initExtResolver0    *net.Resolver
 	sysResolver         *net.Resolver
 	customDNSConfigured bool
 	happyDelay          time.Duration
@@ -412,6 +421,9 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 			PreferGo: true,
 			Dial:     udpDialTo(srvAddr, o.bindIP),
 		})
+	}
+	if !customDNS && len(o.dnsResolvers) > 0 {
+		o.initExtResolver0 = o.dnsResolvers[0]
 	}
 
 	if c.BlockPrivate {
@@ -547,6 +559,16 @@ func fqdnForExternalDNS(host string) string {
 	return host + "."
 }
 
+func (o *Outbound) hasUnmockedDefaultExternalDNS() bool {
+	if len(o.dnsServers) != 2 || o.dnsServers[0] != "1.1.1.1:53" || o.dnsServers[1] != "8.8.8.8:53" {
+		return false
+	}
+	if len(o.dnsResolvers) == 0 {
+		return true
+	}
+	return o.dnsResolvers[0] == o.initExtResolver0
+}
+
 func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) ([]net.IP, error) {
 	servers := o.dnsServers
 	if len(servers) == 0 {
@@ -577,40 +599,59 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 		ch <- raceResult{ips: o.filterRoutableIPs(ips)}
 	}()
 
-	for i, srv := range servers {
-		var r *net.Resolver
-		if i < len(o.dnsResolvers) && o.dnsResolvers[i] != nil && len(o.dnsResolvers) == len(servers) {
-			r = o.dnsResolvers[i]
-		} else {
-			r = &net.Resolver{
-				PreferGo: true,
-				Dial:     udpDialTo(srv, o.bindIP),
-			}
+	extLaunched := false
+	launchExternals := func() {
+		if extLaunched {
+			return
 		}
-		go func(res *net.Resolver) {
-			ips, err := res.LookupIP(raceCtx, netProto, extHost)
-			if err != nil {
-				ch <- raceResult{err: err}
-				return
+		extLaunched = true
+		for i, srv := range servers {
+			var r *net.Resolver
+			if i < len(o.dnsResolvers) && o.dnsResolvers[i] != nil && len(o.dnsResolvers) == len(servers) {
+				r = o.dnsResolvers[i]
+			} else {
+				r = &net.Resolver{
+					PreferGo: true,
+					Dial:     udpDialTo(srv, o.bindIP),
+				}
 			}
-			ch <- raceResult{ips: o.filterRoutableIPs(ips)}
-		}(r)
+			go func(res *net.Resolver) {
+				ips, err := res.LookupIP(raceCtx, netProto, extHost)
+				if err != nil {
+					ch <- raceResult{err: err}
+					return
+				}
+				ch <- raceResult{ips: o.filterRoutableIPs(ips)}
+			}(r)
+		}
 	}
 
 	var (
-		lastErr     error
-		missTimer   *time.Timer
-		missTimerCh <-chan time.Time
+		hedgeTimer   *time.Timer
+		hedgeTimerCh <-chan time.Time
+		lastErr      error
+		missTimer    *time.Timer
+		missTimerCh  <-chan time.Time
 	)
+	if o.customDNSConfigured {
+		launchExternals()
+	} else {
+		hedgeTimer = time.NewTimer(dnsExternalHedgeDelay)
+		hedgeTimerCh = hedgeTimer.C
+	}
 	defer func() {
+		if hedgeTimer != nil {
+			hedgeTimer.Stop()
+		}
 		if missTimer != nil {
 			missTimer.Stop()
 		}
 	}()
 
-	for i := 0; i < total; i++ {
+	for received := 0; received < total; {
 		select {
 		case res := <-ch:
+			received++
 			if len(res.ips) > 0 {
 				raceCancel()
 				return res.ips, nil
@@ -618,11 +659,26 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 			if res.err != nil {
 				lastErr = res.err
 			}
+			if !extLaunched {
+				if hedgeTimer != nil {
+					if !hedgeTimer.Stop() {
+						select {
+						case <-hedgeTimer.C:
+						default:
+						}
+					}
+				}
+				hedgeTimerCh = nil
+				launchExternals()
+			}
 			// 一旦任一存活上游明确返回 NODATA/NXDOMAIN，仅留 30ms 宽限窗口给其余上游，杜绝黑洞 DNS 拖慢纯 IPv6 回退
-			if missTimer == nil && i < total-1 && isDefinitiveDNSMiss(res.err) {
+			if missTimer == nil && received < total && isDefinitiveDNSMiss(res.err) {
 				missTimer = time.NewTimer(30 * time.Millisecond)
 				missTimerCh = missTimer.C
 			}
+		case <-hedgeTimerCh:
+			hedgeTimerCh = nil
+			launchExternals()
 		case <-missTimerCh:
 			raceCancel()
 			if lastErr != nil {
@@ -650,8 +706,8 @@ func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP,
 	if sysRes == nil {
 		sysRes = bootDefaultResolver
 	}
-	// 单元测试安全守卫：若测试显式挂载了 o.lookupIP 或注入了自定义 o.sysResolver（且未配置自定义 DNSServers），严格走单解析器路径
-	if o.lookupIP != nil || (sysRes != bootDefaultResolver && !o.customDNSConfigured) {
+	// 单元测试安全守卫：若测试显式挂载了 o.lookupIP 或仅注入了自定义 o.sysResolver（未配置或mock外部 DNS），严格走单解析器路径
+	if o.lookupIP != nil || (sysRes != bootDefaultResolver && !o.customDNSConfigured && o.hasUnmockedDefaultExternalDNS()) {
 		lookupFn := o.lookupIP
 		if lookupFn == nil {
 			lookupFn = sysRes.LookupIP
@@ -729,6 +785,34 @@ func (o *Outbound) promoteCachedIP(host string, winner net.IP) {
 	o.dnsCache[host] = cur
 }
 
+func (o *Outbound) demoteCachedIP(host string, failed net.IP) {
+	if host == "" || failed == nil {
+		return
+	}
+	o.dnsMu.Lock()
+	defer o.dnsMu.Unlock()
+	cur, ok := o.dnsCache[host]
+	if !ok || len(cur.ips) <= 1 || cur.ips[len(cur.ips)-1].Equal(failed) {
+		return
+	}
+	idx := -1
+	for j := 0; j < len(cur.ips)-1; j++ {
+		if cur.ips[j].Equal(failed) {
+			idx = j
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	demoted := make([]net.IP, len(cur.ips))
+	copy(demoted[:idx], cur.ips[:idx])
+	copy(demoted[idx:len(cur.ips)-1], cur.ips[idx+1:])
+	demoted[len(cur.ips)-1] = cur.ips[idx]
+	cur.ips = demoted
+	o.dnsCache[host] = cur
+}
+
 func (o *Outbound) evictDNSCacheLocked(now time.Time, incomingHost string) {
 	if _, exists := o.dnsCache[incomingHost]; exists && len(o.dnsCache) <= maxDNSCacheEntries {
 		return
@@ -777,7 +861,7 @@ func (o *Outbound) LookupCachedIPs(host string) ([]net.IP, bool) {
 	if now.Before(e.expiresAt) {
 		return e.ips, true
 	}
-	// Stale-While-Revalidate: 过期 2 分钟内零等待返回缓存 IP，后台异步刷新
+	// Stale-While-Revalidate: 过期 30 分钟内零等待返回缓存 IP，后台异步刷新
 	if now.Sub(e.expiresAt) < dnsCacheSWRWindow {
 		o.dnsMu.Lock()
 		cur, stillOK := o.dnsCache[host]
@@ -909,6 +993,9 @@ func (o *Outbound) Dial(ctx context.Context, host string, port int) (net.Conn, e
 			}
 			inFlight--
 			lastErr = res.err
+			if ctx.Err() == nil && isDomain {
+				o.demoteCachedIP(host, res.ip)
+			}
 			// 若当前最新发起的候选节点在 150ms 内提前失败（如 ECONNREFUSED），立即启动下一候选无需傻等剩余延迟
 			if nextIdx < maxCandidates && (inFlight == 0 || res.idx == nextIdx-1) {
 				if timerCh != nil {
@@ -1034,6 +1121,8 @@ func connLastActive(c net.Conn) int64 {
 			c = v.Conn
 		case *tls.Conn:
 			c = v.NetConn()
+		case *wsConn:
+			c = v.Conn
 		case *ssConn:
 			c = v.Conn
 		default:
@@ -1043,16 +1132,51 @@ func connLastActive(c net.Conn) int64 {
 	return 0
 }
 
-// enableTCPNoDelay 穿透外层协议包装，为底层 TCP 套接字开启 TCP_NODELAY 降低首包交互延迟
+type halfCloseGraceProvider interface {
+	HalfCloseGrace() time.Duration
+}
+
+func connHalfCloseGrace(c net.Conn) time.Duration {
+	for depth := 0; c != nil && depth < 8; depth++ {
+		if p, ok := c.(halfCloseGraceProvider); ok {
+			if g := p.HalfCloseGrace(); g > 0 {
+				return g
+			}
+		}
+		switch v := c.(type) {
+		case *bufConn:
+			c = v.Conn
+		case *tls.Conn:
+			c = v.NetConn()
+		case *visionConn:
+			c = v.Conn
+		case *wsConn:
+			c = v.Conn
+		case *ssConn:
+			c = v.Conn
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
+// enableTCPNoDelay 穿透外层协议包装，为底层 TCP 套接字开启 TCP_NODELAY 及平台反缓冲膨胀参数（如 Linux TCP_NOTSENT_LOWAT）
 func enableTCPNoDelay(c net.Conn) {
-	for c != nil {
+	for depth := 0; c != nil && depth < 8; depth++ {
 		switch v := c.(type) {
 		case *net.TCPConn:
 			_ = v.SetNoDelay(true)
+			applyPlatformTCPSockopts(v)
 			return
 		case *tls.Conn:
 			c = v.NetConn()
 		case *bufConn:
+			c = v.Conn
+		case *visionConn:
+			if v.rawNetConn != nil && v.rawNetConn != v.Conn {
+				enableTCPNoDelay(v.rawNetConn)
+			}
 			c = v.Conn
 		case *wsConn:
 			c = v.Conn
@@ -1092,6 +1216,15 @@ func relay(a, b net.Conn, idle time.Duration) {
 	closeGrace := 20 * time.Second
 	if idle > 0 && idle < closeGrace {
 		closeGrace = idle
+	}
+	if ga := connHalfCloseGrace(a); ga > 0 && ga < closeGrace {
+		closeGrace = ga
+	}
+	if gb := connHalfCloseGrace(b); gb > 0 && gb < closeGrace {
+		closeGrace = gb
+	}
+	if closeGrace > 0 && closeGrace < poll {
+		poll = closeGrace
 	}
 
 	effectiveLatest := func() int64 {
@@ -1284,6 +1417,7 @@ func (s *Server) Serve(ctx context.Context) {
 				s.guard.Release(ip)
 				s.wg.Done()
 			}()
+			enableTCPNoDelay(c)
 			s.h(ctx, c)
 		}()
 	}

@@ -22,8 +22,8 @@ const (
 	udpDNSConcurrency              = 128
 	maxUDPPendingPerKey            = 32
 	udpSlowDNSTimeout              = 3 * time.Second
-	udpReaperInterval              = 5 * time.Second
-	udpDNSMaxTTL                   = 12 * time.Second
+	udpReaperInterval              = 3 * time.Second
+	udpDNSMaxTTL                   = 5 * time.Second
 	udpDNSMinTTL                   = 2 * time.Second
 	udpMaxReadPoll                 = 15 * time.Second
 	removedTombstoneCap            = 64
@@ -466,8 +466,10 @@ func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int
 				m.mu.Unlock()
 				return fmt.Errorf("listen outbound udp: %w", err)
 			}
-			_ = outConn.SetReadBuffer(udpSocketBufferBytes)
-			_ = outConn.SetWriteBuffer(udpSocketBufferBytes)
+			if targetPort != 53 {
+				_ = outConn.SetReadBuffer(udpSocketBufferBytes)
+				_ = outConn.SetWriteBuffer(udpSocketBufferBytes)
+			}
 
 			ctx, cancel := context.WithCancel(m.ctx)
 			sess = &UDPSession{
@@ -487,8 +489,9 @@ func (m *UDPManager) sendResolved(clientKey string, ips []net.IP, targetPort int
 		m.mu.Unlock()
 	}
 
-	if targetPort != 53 && sess.isDNS.Load() {
-		sess.isDNS.Store(false)
+	if targetPort != 53 && sess.isDNS.CompareAndSwap(true, false) {
+		_ = sess.outConn.SetReadBuffer(udpSocketBufferBytes)
+		_ = sess.outConn.SetWriteBuffer(udpSocketBufferBytes)
 	}
 	if respHandler != nil {
 		sess.handlerMu.Lock()
