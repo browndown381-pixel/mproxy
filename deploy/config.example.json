@@ -13,6 +13,9 @@
   },
   "outbound": {
     "dial_timeout": "8s",
+    "happy_eyeballs_delay": "150ms",
+    "block_quic_on_tcp": true,
+    "dns_servers": ["1.1.1.1:53", "8.8.8.8:53"],
     "block_private": true,
     "bind": ""
   },
@@ -21,6 +24,7 @@
       "type": "vless",
       "listen": "0.0.0.0:443",
       "udp": true,
+      "flow": "xtls-rprx-vision",
       "passwords": ["a5e18239-6523-446f-b258-2e06180632a7"],
       "tls": {
         "cert": "/etc/mproxy/cert.pem",
@@ -30,15 +34,28 @@
     },
     {
       "type": "vless",
-      "listen": "0.0.0.0:8080",
+      "listen": "0.0.0.0:2053",
       "udp": true,
+      "flow": "xtls-rprx-vision",
       "passwords": ["a5e18239-6523-446f-b258-2e06180632a7"],
-      "transport": {
-        "type": "ws",
-        "ws": {
-          "path": "/vless-ws"
-        }
+      "reality": {
+        "dest": "www.microsoft.com:443",
+        "server_names": ["www.microsoft.com", "microsoft.com"],
+        "private_key": "HnC_UdZiuMqFyVI-3QbppBImfBHm3JN9LnmYapAH83A",
+        "public_key": "a47htyEO-vp9fx9kcyzkw3_5hdCY6TMMoBH6MSNGAAQ",
+        "short_ids": ["9594d340081542c4"]
       }
+    },
+    {
+      "type": "anytls",
+      "listen": "0.0.0.0:8443",
+      "udp": true,
+      "tls": {
+        "cert": "/etc/letsencrypt/live/example.com/fullchain.pem",
+        "key": "/etc/letsencrypt/live/example.com/privkey.pem"
+      },
+      "password": "CHANGE_ME_ANYTLS_SECURE_PASSWORD",
+      "fallback": "127.0.0.1:8088"
     },
     {
       "type": "hysteria2",
@@ -52,6 +69,18 @@
         "password": "CHANGE_ME_HY2_SECURE_TOKEN",
         "alpn": ["h3"],
         "masquerade": "127.0.0.1:8088"
+      }
+    },
+    {
+      "type": "vless",
+      "listen": "0.0.0.0:8080",
+      "udp": true,
+      "passwords": ["a5e18239-6523-446f-b258-2e06180632a7"],
+      "transport": {
+        "type": "ws",
+        "ws": {
+          "path": "/vless-ws"
+        }
       }
     },
     {

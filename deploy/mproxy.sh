@@ -48,6 +48,294 @@ get_bbr_status() {
     fi
 }
 
+# 自动放行防火墙新协议端口 (443, 8443 TCP/UDP, 2053 TCP, 20000:50000 UDP, 8080, 9443, 8388)
+ensure_firewall_ports() {
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+        ufw allow 443/tcp >/dev/null 2>&1 || true
+        ufw allow 8443/tcp >/dev/null 2>&1 || true
+        ufw allow 8443/udp >/dev/null 2>&1 || true
+        ufw allow 2053/tcp >/dev/null 2>&1 || true
+        ufw allow 20000:50000/udp >/dev/null 2>&1 || true
+        ufw allow 8080/tcp >/dev/null 2>&1 || true
+        ufw allow 9443/tcp >/dev/null 2>&1 || true
+        ufw allow 8388/tcp >/dev/null 2>&1 || true
+        ufw allow 8388/udp >/dev/null 2>&1 || true
+    elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+        firewall-cmd --permanent --add-port=443/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=8443/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=8443/udp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=2053/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=20000:50000/udp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=8080/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=9443/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=8388/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=8388/udp >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+
+# 现有配置文件无损自动升级助手 (保留全部已有监听器/端口/UUID/密码/证书路径，按需注入 AnyTLS 与 Reality-Vision)
+migrate_config_file() {
+    local cfg_file="${1:-$CONFIG_FILE}"
+    local bin_core="${2:-$BIN_CORE}"
+
+    if [[ ! -f "$cfg_file" ]]; then
+        echo -e "${RED}[错误]${PLAIN} 配置文件不存在: $cfg_file"
+        return 1
+    fi
+    local py_bin=""
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        py_bin="python3"
+    elif command -v python >/dev/null 2>&1 && python -c 'import json, sys; assert sys.version_info[0] >= 3' >/dev/null 2>&1; then
+        py_bin="python"
+    fi
+    if [[ -z "$py_bin" ]]; then
+        echo -e "${YELLOW}[提示]${PLAIN} 未检测到可用的 Python 3 环境，跳过配置文件自动迁移（原有配置保持不变）。"
+        return 0
+    fi
+
+    local cfg_dir
+    cfg_dir="$(dirname "$cfg_file")"
+    if [[ "$cfg_dir" == "/etc/mproxy" ]]; then
+        mkdir -p /etc/mproxy 2>/dev/null || true
+        if [[ ! -f /etc/mproxy/cert.pem || ! -f /etc/mproxy/key.pem ]] && command -v openssl >/dev/null 2>&1; then
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+                -keyout /etc/mproxy/key.pem -out /etc/mproxy/cert.pem \
+                -days 3650 -nodes -subj "/CN=www.microsoft.com" >/dev/null 2>&1 || true
+            chmod 600 /etc/mproxy/key.pem 2>/dev/null || true
+        fi
+    fi
+
+    local bak_file="${cfg_file}.bak.$(date +%s)"
+    cp -p "$cfg_file" "$bak_file"
+
+    local mig_rc=0
+    "$py_bin" - "$cfg_file" "$bin_core" << 'PYEOF' || mig_rc=$?
+import json
+import os
+import secrets
+import string
+import subprocess
+import sys
+import uuid
+
+cfg_path = sys.argv[1]
+bin_core = sys.argv[2]
+
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+if not isinstance(cfg, dict):
+    sys.exit(1)
+
+changed = False
+
+outbound = cfg.get("outbound")
+if not isinstance(outbound, dict):
+    outbound = {}
+    cfg["outbound"] = outbound
+    changed = True
+
+if not outbound.get("dial_timeout"):
+    outbound["dial_timeout"] = "8s"
+    changed = True
+if not outbound.get("happy_eyeballs_delay"):
+    outbound["happy_eyeballs_delay"] = "150ms"
+    changed = True
+if "block_quic_on_tcp" not in outbound or outbound["block_quic_on_tcp"] is None:
+    outbound["block_quic_on_tcp"] = True
+    changed = True
+if "block_private" not in outbound:
+    outbound["block_private"] = True
+    changed = True
+if "bind" not in outbound:
+    outbound["bind"] = ""
+    changed = True
+
+listeners = cfg.get("listeners")
+if not isinstance(listeners, list):
+    sys.exit(1)
+
+def extract_port(listen_str):
+    if not isinstance(listen_str, str) or ":" not in listen_str:
+        return ""
+    return listen_str.rsplit(":", 1)[-1].strip()
+
+tcp_ports = set()
+all_ports = set()
+has_anytls = False
+has_reality = False
+existing_tls_cert = ""
+existing_tls_key = ""
+existing_fallback = ""
+existing_vless_uuid = ""
+
+for item in listeners:
+    if not isinstance(item, dict):
+        continue
+    ltype = str(item.get("type", "")).strip().lower()
+    port = extract_port(item.get("listen", ""))
+    if port:
+        all_ports.add(port)
+        if ltype not in ("hysteria2", "hy2"):
+            tcp_ports.add(port)
+
+    if ltype == "anytls":
+        has_anytls = True
+
+    reality_cfg = item.get("reality")
+    if isinstance(reality_cfg, dict) and bool(reality_cfg):
+        has_reality = True
+
+    tls_cfg = item.get("tls")
+    if not existing_tls_cert and isinstance(tls_cfg, dict):
+        c_path = str(tls_cfg.get("cert", "")).strip()
+        k_path = str(tls_cfg.get("key", "")).strip()
+        if c_path and k_path:
+            existing_tls_cert = c_path
+            existing_tls_key = k_path
+
+    if not existing_fallback:
+        fb = str(item.get("fallback", "")).strip()
+        if fb:
+            existing_fallback = fb
+
+    if not existing_vless_uuid and ltype == "vless":
+        pws = item.get("passwords")
+        if isinstance(pws, list) and len(pws) > 0 and str(pws[0]).strip():
+            existing_vless_uuid = str(pws[0]).strip()
+        else:
+            users = item.get("users")
+            if isinstance(users, dict) and len(users) > 0:
+                first_val = str(next(iter(users.values()))).strip()
+                if first_val:
+                    existing_vless_uuid = first_val
+
+def gen_secret(length=16):
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+if not has_anytls and "8443" not in tcp_ports:
+    cert_path = existing_tls_cert or "/etc/mproxy/cert.pem"
+    key_path = existing_tls_key or "/etc/mproxy/key.pem"
+    fallback_addr = existing_fallback or "127.0.0.1:8088"
+    if extract_port(fallback_addr) in tcp_ports:
+        fallback_addr = "127.0.0.1:18088"
+
+    anytls_listener = {
+        "type": "anytls",
+        "listen": "0.0.0.0:8443",
+        "udp": True,
+        "tls": {
+            "cert": cert_path,
+            "key": key_path,
+        },
+        "password": gen_secret(16),
+        "fallback": fallback_addr,
+    }
+    listeners.append(anytls_listener)
+    tcp_ports.add("8443")
+    all_ports.add("8443")
+    changed = True
+    print("[迁移] 已在 0.0.0.0:8443 (TCP) 注入 AnyTLS 多路复用节点（自动复用证书: " + cert_path + "）")
+
+if not has_reality and "2053" not in all_ports:
+    proc = subprocess.run([bin_core, "-keygen"], capture_output=True, text=True, check=True)
+    priv_key = ""
+    pub_key = ""
+    short_id = ""
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            if parts[0] == "PrivateKey:":
+                priv_key = parts[1].strip()
+            elif parts[0] == "PublicKey:":
+                pub_key = parts[1].strip()
+            elif parts[0] == "ShortID:":
+                short_id = parts[1].strip()
+    if not priv_key or not pub_key:
+        raise RuntimeError("mproxy-core -keygen did not return valid X25519 keys")
+    if not short_id:
+        short_id = secrets.token_hex(8)
+
+    vless_uuid = existing_vless_uuid or str(uuid.uuid4())
+    reality_listener = {
+        "type": "vless",
+        "listen": "0.0.0.0:2053",
+        "udp": True,
+        "flow": "xtls-rprx-vision",
+        "passwords": [vless_uuid],
+        "reality": {
+            "dest": "www.microsoft.com:443",
+            "server_names": ["www.microsoft.com", "microsoft.com"],
+            "private_key": priv_key,
+            "public_key": pub_key,
+            "short_ids": [short_id],
+        },
+    }
+    listeners.append(reality_listener)
+    tcp_ports.add("2053")
+    all_ports.add("2053")
+    changed = True
+    print("[迁移] 已在 0.0.0.0:2053 (TCP) 注入 VLESS + Reality + XTLS-Vision 免域名强抗封锁节点")
+
+if not changed:
+    sys.exit(2)
+
+tmp_path = cfg_path + ".tmp." + str(os.getpid())
+with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.replace(tmp_path, cfg_path)
+PYEOF
+
+    if [[ $mig_rc -eq 2 ]]; then
+        rm -f "$bak_file"
+        echo -e "${GREEN}[保持]${PLAIN} 当前配置文件已包含全部最新特性 (AnyTLS / Reality-Vision / Happy Eyeballs)，无需修改。"
+        return 0
+    elif [[ $mig_rc -ne 0 ]]; then
+        cp -f "$bak_file" "$cfg_file"
+        chmod 600 "$cfg_file" 2>/dev/null || true
+        echo -e "${RED}[回滚]${PLAIN} 配置迁移异常，已恢复原配置 (备份: ${bak_file})！"
+        return 1
+    fi
+
+    chmod 600 "$cfg_file" 2>/dev/null || true
+    if ! "$bin_core" -t -c "$cfg_file" >/dev/null 2>&1; then
+        cp -f "$bak_file" "$cfg_file"
+        chmod 600 "$cfg_file" 2>/dev/null || true
+        echo -e "${RED}[回滚]${PLAIN} 迁移后配置未通过 mproxy-core -t 语法校验，已自动恢复原配置 (备份: ${bak_file})！"
+        return 1
+    fi
+
+    echo -e "${GREEN}[成功]${PLAIN} 配置已无损升级并通过语法校验 (原配置备份: ${bak_file})"
+    return 0
+}
+
+# 一键无损升级现有配置、放行防火墙、重启服务并打印最新订阅链接
+upgrade_config() {
+    check_root
+    echo -e "${CYAN}正在检查并无损升级现有配置文件 (${CONFIG_FILE})...${PLAIN}"
+    if ! migrate_config_file "$CONFIG_FILE" "$BIN_CORE"; then
+        return 1
+    fi
+    ensure_firewall_ports
+    if ! "$BIN_CORE" -t -c "$CONFIG_FILE"; then
+        echo -e "${RED}[错误] 配置文件校验失败，已中止重启！${PLAIN}"
+        return 1
+    fi
+    systemctl restart "$SERVICE_NAME"
+    sleep 1
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        echo -e "${GREEN}[成功] mproxy 已使用升级后的配置重启生效！${PLAIN}"
+        echo -e "${YELLOW}[云安全组提醒]${PLAIN} 请确认云服务器安全组已放行 TCP: ${CYAN}443, 8443 (AnyTLS), 2053 (Reality), 8080, 9443${PLAIN} 及 UDP: ${CYAN}8443 (Hy2), 20000-50000${PLAIN}\n"
+        view_sub
+    else
+        echo -e "${RED}[失败] 服务重启异常，请执行 journalctl -u mproxy -n 30 查看日志！${PLAIN}"
+        return 1
+    fi
+}
+
 # 启动服务
 start_service() {
     check_root
@@ -285,7 +573,7 @@ manage_port_hop() {
     fi
 }
 
-# 一键从 GitHub 获取最新 Release 或源码更新
+# 一键从 GitHub 获取最新 Release 或源码更新（自动无损升级现有配置）
 update_mproxy() {
     check_root
     echo -e "${CYAN}正在从 GitHub (${GITHUB_REPO}) 获取最新版本更新 mproxy...${PLAIN}"
@@ -323,7 +611,7 @@ update_mproxy() {
         updated=1
     fi
 
-    # 若 Release 暂未生成，回退拉取你仓库最新源码编译或调用在线安装器
+    # 若 Release 暂未生成，回退拉取仓库最新源码编译或调用在线安装器
     if [[ $updated -eq 0 ]]; then
         if [[ -x /usr/local/go/bin/go ]]; then
             export PATH=$PATH:/usr/local/go/bin
@@ -359,8 +647,22 @@ update_mproxy() {
         mv -f "$tmp_sh" /usr/local/bin/mproxy
     fi
 
+    # 自动无损升级现有配置（补充 AnyTLS / Reality-Vision / Happy Eyeballs 特性）并放行防火墙端口
+    if [[ -f "$CONFIG_FILE" ]]; then
+        migrate_config_file "$CONFIG_FILE" "$BIN_CORE" || true
+    fi
+    ensure_firewall_ports
+
+    if [[ -f "$CONFIG_FILE" ]] && ! "$BIN_CORE" -t -c "$CONFIG_FILE"; then
+        echo -e "${RED}[错误] 配置文件校验失败，已中止重启服务！${PLAIN}"
+        exit 1
+    fi
+
     systemctl restart "$SERVICE_NAME"
-    echo -e "${GREEN}[成功] mproxy 已从 ${GITHUB_REPO} 更新至最新版本并重启！${PLAIN}"
+    echo -e "${GREEN}[成功] mproxy 已从 ${GITHUB_REPO} 更新至最新版本并完成配置无损升级！${PLAIN}\n"
+    if [[ -f "$CONFIG_FILE" ]]; then
+        view_sub
+    fi
     exit 0
 }
 
@@ -432,6 +734,10 @@ case "$1" in
         enable_bbr
         exit 0
         ;;
+    upgrade-config|migrate|migrate-config)
+        upgrade_config
+        exit $?
+        ;;
     update|upgrade)
         update_mproxy
         exit 0
@@ -465,11 +771,12 @@ show_menu() {
     echo -e " ${GREEN}9.${PLAIN} 修改服务端配置文件 (config.json)"
     echo -e " ${GREEN}10.${PLAIN} 一键开启与优化 BBR 内核加速"
     echo -e " ${GREEN}11.${PLAIN} 一键在线更新 mproxy 至最新版本 (mproxy update)"
-    echo -e " ${RED}12.${PLAIN} 彻底卸载 mproxy"
+    echo -e " ${GREEN}12.${PLAIN} 无损升级现有配置并注入新协议 (mproxy upgrade-config)"
+    echo -e " ${RED}13.${PLAIN} 彻底卸载 mproxy"
     echo -e "------------------------------------------------------------------"
     echo -e " ${CYAN}0.${PLAIN} 退出管理面板"
     echo -e "=================================================================="
-    echo -e "请输入选项 [0-12]: \c"
+    echo -e "请输入选项 [0-13]: \c"
     read -r num
 
     case "$num" in
@@ -484,7 +791,8 @@ show_menu() {
         9) edit_config ;;
         10) enable_bbr ;;
         11) update_mproxy ;;
-        12) uninstall_mproxy ;;
+        12) upgrade_config ;;
+        13) uninstall_mproxy ;;
         0) exit 0 ;;
         *) echo -e "${RED}[错误] 无效选项！${PLAIN}" ;;
     esac
