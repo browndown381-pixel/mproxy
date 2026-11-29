@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -11,11 +12,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/netip"
 	"sync"
 	"time"
 )
+
+const vlessXUDPMaxSessions = 4096
 
 var (
 	errVlessAuth    = errors.New("vless: authentication failed")
@@ -23,12 +25,13 @@ var (
 )
 
 type vlessHandler struct {
-	uuids    map[[16]byte]string // UUID -> Username
-	out      *Outbound
-	guard    *Guard
-	lim      Limits
-	udpMgr   *UDPManager
-	fallback string
+	uuids          map[[16]byte]string // UUID -> Username
+	out            *Outbound
+	guard          *Guard
+	lim            Limits
+	udpMgr         *UDPManager
+	fallback       string
+	allowWSUpgrade bool
 }
 
 func parseUUID(s string) ([16]byte, error) {
@@ -66,12 +69,13 @@ func parseUUID(s string) ([16]byte, error) {
 
 func newVLESSHandler(lc ListenerConfig, out *Outbound, g *Guard, lim Limits, udpMgr *UDPManager) (*vlessHandler, error) {
 	h := &vlessHandler{
-		uuids:    make(map[[16]byte]string),
-		out:      out,
-		guard:    g,
-		lim:      lim,
-		udpMgr:   udpMgr,
-		fallback: lc.Fallback,
+		uuids:          make(map[[16]byte]string),
+		out:            out,
+		guard:          g,
+		lim:            lim,
+		udpMgr:         udpMgr,
+		fallback:       lc.Fallback,
+		allowWSUpgrade: lc.Reality == nil && (lc.Transport == nil || lc.Transport.Type != "ws"),
 	}
 	for user, idStr := range lc.Users {
 		u, err := parseUUID(idStr)
@@ -106,7 +110,12 @@ func isHTTPMethodPrefix(b []byte) bool {
 }
 
 func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
-	ip := addrOf(c)
+	if release, ok := acquireWSRealIP(h.guard, c); !ok {
+		return
+	} else if release != nil {
+		defer release()
+	}
+
 	hsTimeout := h.lim.HandshakeTimeout.Duration
 	if hsTimeout <= 0 {
 		hsTimeout = 10 * time.Second
@@ -122,52 +131,71 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 		return
 	}
 	if peek1[0] != 0x00 {
+		// 已位于 WebSocket 隧道内的连接绝不再做嵌套 HTTP/WS 升级，避免预认证 WS-in-WS 递归炸弹
+		if isWSConn(c) {
+			return
+		}
 		if peek4, pErr := br.Peek(4); pErr == nil && isHTTPMethodPrefix(peek4) {
-			// 完整读取跨越多个 TLS Record 的 HTTP 头部（根治 ?ed=2048 携带大 ClientHello 时的 200 OK 误回落）
-			req, rErr := http.ReadRequest(br)
+			// 有界读取跨越多个 TLS Record 的 HTTP 头部（上限 32 KiB，防止 OOM 同时兼容 ?ed=2048 大首包）
+			req, rErr := readBoundedHTTPRequest(br, defaultMaxHTTPHeaderBytes)
 			if rErr != nil {
 				return
 			}
-			if containsFold(req.Header.Get("Upgrade"), "websocket") {
+			if h.allowWSUpgrade && containsFold(req.Header.Get("Upgrade"), "websocket") {
 				wsC, uErr := UpgradeWebSocketWithRequest(c, br, req, &WSConfig{})
 				if uErr != nil {
 					return
 				}
 				defer wsC.Close()
-				h.handle(ctx, wsC)
+				if releaseWS, ok := acquireWSRealIP(h.guard, wsC); !ok {
+					return
+				} else if releaseWS != nil {
+					defer releaseWS()
+				}
+				// 单次内联切换至 wsC，绝不递归调用 h.handle（杜绝嵌套 WS-in-WS 栈膨胀与重复 pingLoop）
+				c = wsC
+				_ = c.SetDeadline(time.Now().Add(hsTimeout))
+				br = acquireReader(c)
+				defer releaseReader(br)
+				peek1, err = br.Peek(1)
+				if err != nil || peek1[0] != 0x00 {
+					return
+				}
+			} else {
+				// 普通浏览器访问 HTTPS 伪装站，透明转发已解析请求，不触发封禁
+				// 保持有界截止时间覆盖 req.Write(fb) 全过程，防止慢速 POST Body 攻击永久挂死协程
+				if h.fallback != "" {
+					d := net.Dialer{Timeout: 3 * time.Second}
+					if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
+						deadline := time.Now().Add(hsTimeout)
+						_ = c.SetDeadline(deadline)
+						_ = fb.SetDeadline(deadline)
+						if wErr := req.Write(fb); wErr != nil {
+							_ = fb.Close()
+							return
+						}
+						_ = c.SetDeadline(time.Time{})
+						_ = fb.SetDeadline(time.Time{})
+						relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
+						return
+					}
+				}
 				return
 			}
-			// 普通浏览器访问 HTTPS 伪装站，透明转发已解析请求，不触发封禁
-			// 保持有界截止时间覆盖 req.Write(fb) 全过程，防止慢速 POST Body 攻击永久挂死协程
+		} else {
 			if h.fallback != "" {
 				d := net.Dialer{Timeout: 3 * time.Second}
 				if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
-					deadline := time.Now().Add(hsTimeout)
-					_ = c.SetDeadline(deadline)
-					_ = fb.SetDeadline(deadline)
-					if wErr := req.Write(fb); wErr != nil {
-						_ = fb.Close()
-						return
-					}
 					_ = c.SetDeadline(time.Time{})
-					_ = fb.SetDeadline(time.Time{})
 					relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
 					return
 				}
 			}
 			return
 		}
-
-		if h.fallback != "" {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
-				_ = c.SetDeadline(time.Time{})
-				relay(&bufConn{Conn: c, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))
-				return
-			}
-		}
-		return
 	}
+
+	ip := addrOf(c)
 
 	// 1. 读取 VLESS 版本 (1B == 0x00)
 	ver, err := br.ReadByte()
@@ -190,7 +218,9 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 	}
 	if !userFound {
 		// 明确的非法 UUID 认证失败才记入 Guard
-		h.guard.Fail(ip)
+		if h.guard != nil {
+			h.guard.Fail(ip)
+		}
 		if h.fallback != "" {
 			d := net.Dialer{Timeout: 3 * time.Second}
 			if fb, dErr := d.DialContext(ctx, "tcp", h.fallback); dErr == nil {
@@ -212,7 +242,9 @@ func (h *vlessHandler) handle(ctx context.Context, c net.Conn) {
 	}
 
 	// 认证通过：将客户端 IP 加入动态信任白名单，免疫后续误封
-	h.guard.AuthSuccess(ip)
+	if h.guard != nil {
+		h.guard.AuthSuccess(ip)
+	}
 
 	// 3. 读取附加数据流 (Addons) 并解析 Flow (如 xtls-rprx-vision)
 	addonLen, err := br.ReadByte()
@@ -418,15 +450,32 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 	if h.udpMgr == nil {
 		return
 	}
+	idle := h.lim.IdleTimeout.Duration
+	if idle <= 0 {
+		idle = 5 * time.Minute
+	}
 	connID := udpSeq.Add(1)
 	var writeMu sync.Mutex
 
-	type udpTarget struct {
+	type xudpEntry struct {
 		host string
 		port int
+		elem *list.Element
 	}
-	targets := make(map[uint16]udpTarget)
+	targets := make(map[uint16]*xudpEntry)
+	lru := list.New()
 	sessKeys := make(map[uint16]string)
+
+	evictSession := func(id uint16) {
+		if ent, exists := targets[id]; exists {
+			lru.Remove(ent.elem)
+			delete(targets, id)
+		}
+		if k, exists := sessKeys[id]; exists {
+			h.udpMgr.RemoveSession(k)
+			delete(sessKeys, id)
+		}
+	}
 
 	defer func() {
 		for _, k := range sessKeys {
@@ -435,7 +484,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 	}()
 
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+		_ = c.SetReadDeadline(time.Now().Add(idle))
 		var metaLenBytes [2]byte
 		if _, err := io.ReadFull(r, metaLenBytes[:]); err != nil {
 			return
@@ -452,13 +501,31 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 
 		sessID := binary.BigEndian.Uint16(meta[0:2])
 		status := meta[2] // 0x01=New, 0x02=Keep, 0x03=End, 0x04=KeepAlive
-		opt := meta[3]    // bit 0 (0x01) = OptionData
+		opt := meta[3]    // bit 0 (0x01) = OptionData, bit 1 (0x02) = OptionError
 
-		if (status == 0x01 || status == 0x02) && len(meta) >= 8 {
+		unsupportedTCP := false
+		if (status == 0x01 || status == 0x02) && len(meta) >= 5 {
 			netType := meta[4]
-			if netType == 0x02 { // UDP
+			if netType == 0x01 { // 不支持的 Mux.Cool TCP 子流
+				unsupportedTCP = true
+			} else if netType == 0x02 && len(meta) >= 8 { // UDP
 				if tHost, tPort, err := readVLESSAddr(bytes.NewReader(meta[5:])); err == nil && tPort > 0 {
-					targets[sessID] = udpTarget{host: tHost, port: tPort}
+					if ent, exists := targets[sessID]; exists {
+						ent.host = tHost
+						ent.port = tPort
+						lru.MoveToFront(ent.elem)
+					} else {
+						for len(targets) >= vlessXUDPMaxSessions {
+							oldest := lru.Back()
+							if oldest == nil {
+								break
+							}
+							evictSession(oldest.Value.(uint16))
+						}
+						ent := &xudpEntry{host: tHost, port: tPort}
+						ent.elem = lru.PushFront(sessID)
+						targets[sessID] = ent
+					}
 				}
 			}
 		}
@@ -478,12 +545,24 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 			}
 		}
 
-		if status == 0x03 { // SessionEnd
-			if k, exists := sessKeys[sessID]; exists {
-				h.udpMgr.RemoveSession(k)
-				delete(sessKeys, sessID)
+		if unsupportedTCP {
+			evictSession(sessID)
+			endFrame := [6]byte{0x00, 0x04, byte(sessID >> 8), byte(sessID), 0x03, 0x02}
+			writeMu.Lock()
+			_ = c.SetWriteDeadline(time.Now().Add(idle))
+			_, wErr := c.Write(endFrame[:])
+			if wErr == nil {
+				_ = c.SetWriteDeadline(time.Time{})
 			}
-			delete(targets, sessID)
+			writeMu.Unlock()
+			if wErr != nil {
+				return
+			}
+			continue
+		}
+
+		if status == 0x03 { // SessionEnd
+			evictSession(sessID)
 			continue
 		}
 
@@ -494,6 +573,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 		if !ok {
 			continue
 		}
+		lru.MoveToFront(dst.elem)
 
 		key, exists := sessKeys[sessID]
 		if !exists {
@@ -522,7 +602,7 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 
 			writeMu.Lock()
 			defer writeMu.Unlock()
-			_ = c.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+			_ = c.SetWriteDeadline(time.Now().Add(idle))
 			_, err := c.Write(frame)
 			if err == nil {
 				_ = c.SetWriteDeadline(time.Time{})
@@ -530,13 +610,11 @@ func (h *vlessHandler) handleVLESSXUDP(ctx context.Context, c net.Conn, r io.Rea
 			return err
 		})
 		if err != nil && dst.port == 443 {
-			h.udpMgr.RemoveSession(key)
-			delete(sessKeys, sessID)
-			delete(targets, sessID)
+			evictSession(sessID)
 
 			endFrame := [6]byte{0x00, 0x04, byte(sID >> 8), byte(sID), 0x03, 0x00}
 			writeMu.Lock()
-			_ = c.SetWriteDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+			_ = c.SetWriteDeadline(time.Now().Add(idle))
 			_, wErr := c.Write(endFrame[:])
 			if wErr == nil {
 				_ = c.SetWriteDeadline(time.Time{})

@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -417,7 +420,7 @@ func TestWSPingPongUpdatesLastActiveAndCloseStopsPingLoop(t *testing.T) {
 		pingDone: make(chan struct{}),
 	}
 	wc.lastActive.Store(time.Now().Add(-30 * time.Second).UnixNano())
-	go wc.runPingLoop(15*time.Millisecond, 10*time.Millisecond)
+	go wc.runPingLoop(40*time.Millisecond, 10*time.Millisecond)
 
 	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
 	pingOp, srvPingPayload, err := readServerWSFrame(c2)
@@ -435,47 +438,89 @@ func TestWSPingPongUpdatesLastActiveAndCloseStopsPingLoop(t *testing.T) {
 	}
 }
 
-// 5. extractRealClientIP 仅信任回环/内网/链路本地及 Cloudflare 官方 CIDR，忽略不可信公网 IP 8.8.8.8 伪造的 CF-Connecting-IP
+// 5. extractRealClientIP 严格隔离信任边界：
+//   - 仅当直连对端属于 Cloudflare 官方 CIDR 时采信 CF-Connecting-IP，本地/私网反代绝不信任客户端可伪造的 CF-Connecting-IP；
+//   - 本地/私网反代优先信任 X-Real-IP，其次从右向左解析 X-Forwarded-For 跳过可信代理/Cloudflare/私网跳；
+//   - 拒绝解析结果为回环/私网/未指定/Cloudflare 的伪造头，并忽略不可信公网 IP 8.8.8.8 伪造头。
 func TestWSExtractRealClientIPSpoofProtection(t *testing.T) {
-	makeReq := func(hdrs map[string]string) *http.Request {
+	makeReq := func(hdrs map[string][]string) *http.Request {
 		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(
 			"GET /ws HTTP/1.1\r\nHost: example.com\r\n\r\n",
 		)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for k, v := range hdrs {
-			r.Header.Set(k, v)
+		for k, vals := range hdrs {
+			for _, v := range vals {
+				r.Header.Add(k, v)
+			}
 		}
 		return r
 	}
 
-	// 来自 127.0.0.1（本地 Nginx/Caddy 反代）：信任 CF-Connecting-IP
-	reqLoopback := makeReq(map[string]string{"CF-Connecting-IP": "198.51.100.42"})
-	gotLoopback := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqLoopback)
-	if gotLoopback == nil || gotLoopback.String() != "198.51.100.42" {
-		t.Fatalf("from 127.0.0.1: expected 198.51.100.42, got %v", gotLoopback)
+	// 来自 127.0.0.1（本地 Nginx/Caddy 反代）：绝不信任客户端可伪造的 CF-Connecting-IP
+	reqLocalCF := makeReq(map[string][]string{"CF-Connecting-IP": {"198.51.100.42"}})
+	if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqLocalCF); got != nil {
+		t.Fatalf("from 127.0.0.1 with only CF-Connecting-IP: expected nil, got %v", got)
+	}
+	if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("10.0.0.5"), Port: 54321}, reqLocalCF); got != nil {
+		t.Fatalf("from private 10.0.0.5 with only CF-Connecting-IP: expected nil, got %v", got)
 	}
 
-	// 来自 172.68.1.1（Cloudflare 官方 CIDR 172.64.0.0/13）：信任 CF-Connecting-IP
-	reqCF := makeReq(map[string]string{"CF-Connecting-IP": "203.0.113.77"})
+	// 来自 127.0.0.1：信任有效公网 X-Real-IP，拒绝伪造回环/私网/未指定/Cloudflare X-Real-IP
+	reqLocalXRI := makeReq(map[string][]string{"X-Real-IP": {"198.51.100.42"}})
+	if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqLocalXRI); got == nil || got.String() != "198.51.100.42" {
+		t.Fatalf("from 127.0.0.1 X-Real-IP: expected 198.51.100.42, got %v", got)
+	}
+	for _, bad := range []string{"127.0.0.1", "10.0.0.2", "192.168.1.1", "0.0.0.0", "::", "172.68.1.1", "2606:4700::1"} {
+		reqBadXRI := makeReq(map[string][]string{"X-Real-IP": {bad}})
+		if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqBadXRI); got != nil {
+			t.Fatalf("from 127.0.0.1 bad X-Real-IP %q: expected nil, got %v", bad, got)
+		}
+	}
+
+	// 来自 127.0.0.1：从右向左解析 X-Forwarded-For，跳过私网与 Cloudflare 跳并返回最右侧真实公网客户端 IP（忽略左侧伪造 1.1.1.1）
+	reqXFF := makeReq(map[string][]string{
+		"X-Real-IP":       {"172.68.1.1"}, // Nginx 位于 Cloudflare 后方时 X-Real-IP 可能为 CF 边缘 IP，应安全跳过并回落右起 XFF
+		"X-Forwarded-For": {"1.1.1.1, 198.51.100.42, 172.68.1.1, 10.0.0.2"},
+	})
+	if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqXFF); got == nil || got.String() != "198.51.100.42" {
+		t.Fatalf("from 127.0.0.1 right-to-left XFF: expected 198.51.100.42, got %v", got)
+	}
+
+	// 多行 X-Forwarded-For 头：从最后一行最右侧取值
+	reqMultiXFF := makeReq(map[string][]string{
+		"X-Forwarded-For": {"1.1.1.1", "203.0.113.9, 127.0.0.1"},
+	})
+	if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}, reqMultiXFF); got == nil || got.String() != "203.0.113.9" {
+		t.Fatalf("from 127.0.0.1 multi-header XFF: expected 203.0.113.9, got %v", got)
+	}
+
+	// 来自 172.68.1.1（Cloudflare 官方 CIDR 172.64.0.0/13）：信任有效公网 CF-Connecting-IP，拒绝伪造私网/回环/未指定/CF
+	reqCF := makeReq(map[string][]string{"CF-Connecting-IP": {"203.0.113.77"}})
 	gotCF := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("172.68.1.1"), Port: 443}, reqCF)
 	if gotCF == nil || gotCF.String() != "203.0.113.77" {
 		t.Fatalf("from Cloudflare 172.68.1.1: expected 203.0.113.77, got %v", gotCF)
 	}
+	for _, bad := range []string{"127.0.0.1", "10.0.0.1", "0.0.0.0", "104.16.0.1"} {
+		reqCFBad := makeReq(map[string][]string{"CF-Connecting-IP": {bad}})
+		if got := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("172.68.1.1"), Port: 443}, reqCFBad); got != nil {
+			t.Fatalf("from Cloudflare bad CF-Connecting-IP %q: expected nil, got %v", bad, got)
+		}
+	}
 
 	// 来自 Cloudflare IPv6 (2606:4700::1)：信任 CF-Connecting-IP
-	reqCF6 := makeReq(map[string]string{"CF-Connecting-IP": "203.0.113.88"})
+	reqCF6 := makeReq(map[string][]string{"CF-Connecting-IP": {"203.0.113.88"}})
 	gotCF6 := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("2606:4700::1"), Port: 443}, reqCF6)
 	if gotCF6 == nil || gotCF6.String() != "203.0.113.88" {
 		t.Fatalf("from Cloudflare IPv6 2606:4700::1: expected 203.0.113.88, got %v", gotCF6)
 	}
 
 	// 来自不可信公网 IP 8.8.8.8：伪造的 CF-Connecting-IP / X-Real-IP / X-Forwarded-For 必须一律忽略（返回 nil）
-	reqSpoof := makeReq(map[string]string{
-		"CF-Connecting-IP": "198.51.100.99",
-		"X-Real-IP":        "198.51.100.99",
-		"X-Forwarded-For":  "198.51.100.99, 1.1.1.1",
+	reqSpoof := makeReq(map[string][]string{
+		"CF-Connecting-IP": {"198.51.100.99"},
+		"X-Real-IP":        {"198.51.100.99"},
+		"X-Forwarded-For":  {"198.51.100.99, 1.1.1.1"},
 	})
 	gotSpoof := extractRealClientIP(&net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 60000}, reqSpoof)
 	if gotSpoof != nil {
@@ -540,7 +585,7 @@ func TestWSControlFrameSurvivedExpiredWriteDeadline(t *testing.T) {
 		pingDone: make(chan struct{}),
 	}
 	wc.lastActive.Store(time.Now().Add(-30 * time.Second).UnixNano())
-	go wc.runPingLoop(15*time.Millisecond, 10*time.Millisecond)
+	go wc.runPingLoop(40*time.Millisecond, 10*time.Millisecond)
 
 	_ = c2.SetReadDeadline(time.Now().Add(time.Second))
 	srvOp, srvPayload, err := readServerWSFrame(c2)
@@ -885,4 +930,382 @@ func TestWSSubprotocolNotMisdecodedAsEarlyData(t *testing.T) {
 			t.Fatalf("short ?ed=2048 early data mismatch: got %q, want %q", buf[:n], edPayload)
 		}
 	})
+}
+
+// 9. P0-1 回归测试：无载荷空闲 WS 连接即使客户端持续自动回发 Pong 响应服务端 Ping，也必须在 IdleTimeout 到期后被 relay 正常回收
+func TestWSIdleTimeoutReapsDespiteServerPingPong(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	up1, up2 := net.Pipe()
+	defer up1.Close()
+	defer up2.Close()
+
+	now := time.Now().UnixNano()
+	wc := &wsConn{
+		Conn:     c1,
+		r:        bufio.NewReaderSize(c1, 4096),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	wc.lastActive.Store(now)
+	wc.lastCtrlPong.Store(now)
+	go wc.runPingLoop(35*time.Millisecond, 20*time.Millisecond)
+
+	// 模拟客户端自动响应每一次服务端 Ping (0x09) 并回发带掩码 Pong (0x0A)，不发送任何应用载荷
+	var pongsSent atomic.Int32
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		for {
+			_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+			op, payload, err := readServerWSFrame(c2)
+			if err != nil {
+				return
+			}
+			if op == 0x09 {
+				pong := buildMaskedWSFrame(0x0A, payload, [4]byte{0x13, 0x37, 0x42, 0x99})
+				_ = c2.SetWriteDeadline(time.Now().Add(time.Second))
+				if _, wErr := c2.Write(pong); wErr != nil {
+					return
+				}
+				pongsSent.Add(1)
+			}
+		}
+	}()
+
+	const idleTimeout = 200 * time.Millisecond
+	relayDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(relayDone)
+		relay(wc, up1, idleTimeout)
+	}()
+
+	select {
+	case <-relayDone:
+		elapsed := time.Since(start)
+		if elapsed > 1200*time.Millisecond {
+			t.Fatalf("idle WS connection took too long to reap (%v), expected ~%v", elapsed, idleTimeout)
+		}
+	case <-time.After(2 * time.Second):
+		_ = wc.Close()
+		_ = up1.Close()
+		t.Fatal("idle WS connection was NEVER reaped: server Ping/Pong defeated IdleTimeout!")
+	}
+
+	if gotLast := wc.LastActiveNano(); gotLast != now {
+		t.Fatalf("Pong must not overwrite LastActiveNano(): init=%d got=%d", now, gotLast)
+	}
+	if pongsSent.Load() < 2 {
+		t.Fatalf("expected peer to answer >=2 server Pings with Pong before idle reap, got %d", pongsSent.Load())
+	}
+	select {
+	case <-wc.pingDone:
+	case <-time.After(time.Second):
+		t.Fatal("pingLoop did not exit after relay reaped idle WS connection")
+	}
+	_ = c2.Close()
+	<-clientDone
+}
+
+// 10. P0-1 回归测试：死对端在服务端发出 Ping 后 2*interval 内未回发 Pong 时，runPingLoop 主动关闭底层连接并退出
+func TestWSDeadPeerUnansweredPingClosesConn(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	now := time.Now().UnixNano()
+	wc := &wsConn{
+		Conn:     c1,
+		r:        bufio.NewReaderSize(c1, 4096),
+		closed:   make(chan struct{}),
+		pingDone: make(chan struct{}),
+	}
+	wc.lastActive.Store(now)
+	wc.lastCtrlPong.Store(now)
+	go wc.runPingLoop(30*time.Millisecond, 15*time.Millisecond)
+
+	// 对端读取服务端 Ping 但绝不回复 Pong（模拟静默断网/死对端）
+	var pingsSeen atomic.Int32
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		for {
+			_ = c2.SetReadDeadline(time.Now().Add(time.Second))
+			op, _, err := readServerWSFrame(c2)
+			if err != nil {
+				return
+			}
+			if op == 0x09 {
+				pingsSeen.Add(1)
+			}
+		}
+	}()
+
+	start := time.Now()
+	select {
+	case <-wc.pingDone:
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("dead peer ping close took too long: %v", elapsed)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		_ = wc.Close()
+		t.Fatal("runPingLoop failed to close dead peer connection after unanswered Ping")
+	}
+
+	if pingsSeen.Load() == 0 {
+		t.Fatal("expected at least one Ping sent before closing dead peer")
+	}
+	// 底层 c1 必须已被关闭，peer 读循环应迅速收到 EOF/ErrClosed 退出
+	select {
+	case <-peerDone:
+	case <-time.After(time.Second):
+		t.Fatal("peer read did not observe connection close after dead-peer reap")
+	}
+}
+
+// 11. Low #13 & P0-4 回归测试：WS 严格路径边界匹配（/ws 拒绝 /ws2）与超大 HTTP Upgrade 头（>32 KiB）拒绝
+func TestWSPathBoundaryAndOversizedHeaderRejection(t *testing.T) {
+	runUpgrade := func(reqRaw string, cfg *WSConfig) (int, error) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		errCh := make(chan error, 1)
+		go func() {
+			defer c2.Close()
+			_ = c2.SetDeadline(time.Now().Add(2 * time.Second))
+			br := bufio.NewReaderSize(c2, 8192)
+			wsC, err := UpgradeWebSocket(c2, br, cfg)
+			if err == nil {
+				_ = wsC.Close()
+			}
+			errCh <- err
+		}()
+
+		_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+		go func() {
+			_, _ = c1.Write([]byte(reqRaw))
+		}()
+
+		resp, rErr := http.ReadResponse(bufio.NewReaderSize(c1, 4096), nil)
+		srvErr := <-errCh
+		if rErr != nil || resp == nil {
+			return 0, srvErr
+		}
+		return resp.StatusCode, srvErr
+	}
+
+	makeUpgradeReq := func(path string) string {
+		return "GET " + path + " HTTP/1.1\r\n" +
+			"Host: example.com\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+			"Sec-WebSocket-Version: 13\r\n\r\n"
+	}
+
+	cfg := &WSConfig{Path: "/ws"}
+	for _, okPath := range []string{"/ws", "/ws/", "/ws/sub", "/ws?ed=2048"} {
+		status, err := runUpgrade(makeUpgradeReq(okPath), cfg)
+		if err != nil || status != 101 {
+			t.Fatalf("path %q expected 101, got status=%d err=%v", okPath, status, err)
+		}
+	}
+	for _, badPath := range []string{"/ws2", "/ws-other", "/other"} {
+		status, err := runUpgrade(makeUpgradeReq(badPath), cfg)
+		if err == nil || status != 404 {
+			t.Fatalf("path %q expected 404 rejection, got status=%d err=%v", badPath, status, err)
+		}
+	}
+
+	// 超大 >32 KiB Upgrade 请求头必须立即以 errHTTPHeaderTooLarge 拒绝
+	var huge strings.Builder
+	huge.WriteString("GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+	for i := 0; i < 400; i++ {
+		huge.WriteString("X-Huge: " + strings.Repeat("Z", 100) + "\r\n")
+	}
+	huge.WriteString("\r\n")
+	_, err := runUpgrade(huge.String(), cfg)
+	if !errors.Is(err, errHTTPHeaderTooLarge) {
+		t.Fatalf("expected errHTTPHeaderTooLarge on >32KiB WS upgrade header, got %v", err)
+	}
+}
+
+// 12. P0-7 回归测试：经 Cloudflare / 本地反代 WS 还原的真实公网 IP 在 VLESS 与 Trojan 上均严格受 Guard 封禁与单 IP 并发限额约束
+func TestWSRealIPGuardBanAndPerIPLimitEnforcement(t *testing.T) {
+	echoTCP := startEchoTCP(t)
+	out := newOut(t)
+	lim := testLimits()
+	lim.MaxConnsPerIP = 1
+	lim.BanAfterFailures = 2
+	lim.BanDuration.Duration = time.Minute
+	lim.HandshakeTimeout.Duration = 2 * time.Second
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+
+	const testUUID = "a5e18239-6523-446f-b258-2e06180632a7"
+	vh, err := newVLESSHandler(ListenerConfig{
+		Type:      "vless",
+		Passwords: []string{testUUID},
+		Transport: &TransportConfig{Type: "ws", WS: &WSConfig{Path: "/vless-ws"}},
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const trojanPW = "trojan-ws-realip-pw"
+	th, err := newTrojanHandler(ListenerConfig{
+		Type:      "trojan",
+		Passwords: []string{trojanPW},
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造模拟来自 Cloudflare 边缘 172.68.1.1 的升级后 wsConn（内含真实访客 IP）
+	dialCFWS := func(t *testing.T, realClientIP string, h Handler) (client net.Conn, done chan struct{}) {
+		t.Helper()
+		c1, c2 := net.Pipe()
+		cfRaw := &fakeRemoteAddrConn{
+			Conn:  c2,
+			raddr: &net.TCPAddr{IP: net.ParseIP("172.68.1.1"), Port: 44321},
+		}
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			defer cfRaw.Close()
+			br := acquireReader(cfRaw)
+			defer releaseReader(br)
+			wsC, uErr := UpgradeWebSocket(cfRaw, br, &WSConfig{Path: "/ws"})
+			if uErr != nil {
+				return
+			}
+			defer wsC.Close()
+			h(context.Background(), wsC)
+		}()
+
+		_ = c1.SetDeadline(time.Now().Add(3 * time.Second))
+		req := "GET /ws HTTP/1.1\r\n" +
+			"Host: example.com\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+			"Sec-WebSocket-Version: 13\r\n" +
+			"CF-Connecting-IP: " + realClientIP + "\r\n\r\n"
+		if _, err := c1.Write([]byte(req)); err != nil {
+			_ = c1.Close()
+			t.Fatalf("write upgrade req: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReaderSize(c1, 4096), nil)
+		if err != nil || resp.StatusCode != 101 {
+			_ = c1.Close()
+			t.Fatalf("upgrade failed: err=%v resp=%v", err, resp)
+		}
+		return c1, done
+	}
+
+	// (a) Per-IP 并发上限校验（MaxConnsPerIP=1）：同一真实 IP 第二条并发 WS 连接必须被拒绝并增加 stats.Rejected，首条关闭后恢复
+	const ipLimitTest = "198.51.100.61"
+	conn1, done1 := dialCFWS(t, ipLimitTest, vh.handle)
+	// 等待 conn1 进入 vh.handle 并持有 g.conns[ipLimitTest] == 1
+	deadline := time.Now().Add(time.Second)
+	ipLimitAddr := netip.MustParseAddr(ipLimitTest)
+	for time.Now().Before(deadline) {
+		guard.mu.Lock()
+		cnt := guard.conns[ipLimitAddr]
+		guard.mu.Unlock()
+		if cnt == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	rejBefore := stats.Rejected.Load()
+	conn2, done2 := dialCFWS(t, ipLimitTest, vh.handle)
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		_ = conn2.Close()
+		t.Fatal("second concurrent WS connection for same real IP should have been rejected immediately")
+	}
+	_ = conn2.Close()
+	if stats.Rejected.Load() <= rejBefore {
+		t.Fatal("expected stats.Rejected to increment when WS real IP exceeds MaxConnsPerIP")
+	}
+
+	// 关闭 conn1 后，g.conns[ipLimitAddr] 必须归零释放
+	_ = conn1.Close()
+	<-done1
+	guard.mu.Lock()
+	remConns := guard.conns[ipLimitAddr]
+	guard.mu.Unlock()
+	if remConns != 0 {
+		t.Fatalf("expected g.conns[%s] == 0 after close, got %d", ipLimitTest, remConns)
+	}
+
+	// (b) 封禁校验（VLESS + Trojan）：恶意真实 IP 连续 2 次非法认证被拉黑后，第 3 次经 Cloudflare 连入立即被拦截（stats.Banned++），
+	// 而另一合法真实 IP 经同一 Cloudflare 节点仍正常通过！
+	const badIP = "198.51.100.71"
+	const goodIP = "198.51.100.72"
+
+	// 2 次非法 VLESS UUID 认证触发 Guard.Fail(badIP) 封禁
+	badVLESS := make([]byte, 1+16+2)
+	badVLESS[0] = 0x00
+	for i := 1; i <= 16; i++ {
+		badVLESS[i] = 0xEE
+	}
+	for i := 0; i < 2; i++ {
+		c, done := dialCFWS(t, badIP, vh.handle)
+		_, _ = c.Write(buildMaskedWSFrame(0x02, badVLESS, [4]byte{1, 2, 3, 4}))
+		<-done
+		_ = c.Close()
+	}
+
+	// 第 3 次经 Cloudflare 连入 VLESS 与 Trojan 均应被 acquireWSRealIP 立即拒绝且 stats.Banned++
+	bannedBefore := stats.Banned.Load()
+	c3, done3 := dialCFWS(t, badIP, vh.handle)
+	select {
+	case <-done3:
+	case <-time.After(time.Second):
+		_ = c3.Close()
+		t.Fatal("banned real IP was not rejected by VLESS acquireWSRealIP")
+	}
+	_ = c3.Close()
+	if stats.Banned.Load() != bannedBefore+1 {
+		t.Fatalf("expected stats.Banned to increment by 1 for VLESS banned real IP, got delta=%d", stats.Banned.Load()-bannedBefore)
+	}
+
+	c4, done4 := dialCFWS(t, badIP, th.handle)
+	select {
+	case <-done4:
+	case <-time.After(time.Second):
+		_ = c4.Close()
+		t.Fatal("banned real IP was not rejected by Trojan acquireWSRealIP")
+	}
+	_ = c4.Close()
+	if stats.Banned.Load() != bannedBefore+2 {
+		t.Fatalf("expected stats.Banned to increment by 1 for Trojan banned real IP, got delta=%d", stats.Banned.Load()-bannedBefore)
+	}
+
+	// 另一合法真实 IP 经同一 Cloudflare 节点 172.68.1.1 访问 Trojan-WS 依然畅通无阻
+	cGood, doneGood := dialCFWS(t, goodIP, th.handle)
+	sum := sha256.Sum224([]byte(trojanPW))
+	var tReq []byte
+	tReq = append(tReq, []byte(hex.EncodeToString(sum[:]))...)
+	tReq = append(tReq, '\r', '\n', 0x01)
+	tReq = append(tReq, addrBytes(t, echoTCP)...)
+	tReq = append(tReq, '\r', '\n')
+	tReq = append(tReq, []byte("hello-cf-trojan")...)
+	if _, err := cGood.Write(buildMaskedWSFrame(0x02, tReq, [4]byte{5, 6, 7, 8})); err != nil {
+		t.Fatalf("write good trojan-ws frame: %v", err)
+	}
+	op, payload, err := readServerWSFrame(cGood)
+	if err != nil || op != 0x02 || string(payload) != "hello-cf-trojan" {
+		t.Fatalf("good real IP behind same Cloudflare edge failed: op=0x%02x payload=%q err=%v", op, payload, err)
+	}
+	_ = cGood.Close()
+	<-doneGood
 }

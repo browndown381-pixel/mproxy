@@ -1137,3 +1137,69 @@ func TestVLESSQUICPort443FastCloseAndXUDPSessionEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestVisionRejectsTLS13HelloRetryRequest(t *testing.T) {
+	buildServerHelloBody := func(random [32]byte) []byte {
+		var body []byte
+		body = append(body, 0x03, 0x03) // legacy_version TLS 1.2
+		body = append(body, random[:]...)
+		body = append(body, 0x00)       // session_id_len = 0
+		body = append(body, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+		body = append(body, 0x00)       // compression method = null
+		// Extensions: supported_versions (0x002b), len=2, TLS 1.3 (0x0304)
+		body = append(body, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04)
+		return body
+	}
+	wrapHandshakeRecord := func(hsType byte, hsBody []byte) []byte {
+		hsMsg := make([]byte, 4+len(hsBody))
+		hsMsg[0] = hsType
+		hsMsg[1] = byte(len(hsBody) >> 16)
+		hsMsg[2] = byte(len(hsBody) >> 8)
+		hsMsg[3] = byte(len(hsBody))
+		copy(hsMsg[4:], hsBody)
+
+		rec := make([]byte, 5+len(hsMsg))
+		rec[0] = 0x16
+		rec[1], rec[2] = 0x03, 0x03
+		binary.BigEndian.PutUint16(rec[3:5], uint16(len(hsMsg)))
+		copy(rec[5:], hsMsg)
+		return rec
+	}
+
+	var normalRand [32]byte
+	for i := range normalRand {
+		normalRand[i] = byte(i + 1)
+	}
+	realSHBody := buildServerHelloBody(normalRand)
+	hrrBody := buildServerHelloBody(tls13HelloRetryRequestRandom)
+
+	if !isServerHelloTLS13(realSHBody) {
+		t.Fatal("expected normal TLS 1.3 ServerHello to return true")
+	}
+	if isServerHelloTLS13(hrrBody) {
+		t.Fatal("RFC 8446 §4.1.3 HelloRetryRequest magic Random MUST be rejected by isServerHelloTLS13")
+	}
+
+	// Verify visionConn record scanner ignores HRR and only sets isTLS13 on the subsequent real ServerHello
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	var uid [16]byte
+	vc := newVisionConn(c1, uid, false)
+
+	hrrRec := wrapHandshakeRecord(0x02, hrrBody)
+	if appStart, recEnd := vc.scanServerTLSRecords(hrrRec); appStart != -1 || recEnd != -1 {
+		t.Fatalf("unexpected app record match on HRR: (%d, %d)", appStart, recEnd)
+	}
+	if vc.isTLS13 {
+		t.Fatal("visionConn MUST NOT mark isTLS13=true after HelloRetryRequest")
+	}
+
+	realSHRec := wrapHandshakeRecord(0x02, realSHBody)
+	if appStart, recEnd := vc.scanServerTLSRecords(realSHRec); appStart != -1 || recEnd != -1 {
+		t.Fatalf("unexpected app record match on real ServerHello: (%d, %d)", appStart, recEnd)
+	}
+	if !vc.isTLS13 {
+		t.Fatal("visionConn MUST mark isTLS13=true after subsequent real TLS 1.3 ServerHello")
+	}
+}

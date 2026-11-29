@@ -78,6 +78,13 @@ func startEchoUDP(t *testing.T) (*net.UDPConn, string) {
 	return conn, conn.LocalAddr().String()
 }
 
+func newTestGuard(t *testing.T, lim Limits) *Guard {
+	t.Helper()
+	g := NewGuard(lim)
+	t.Cleanup(g.Close)
+	return g
+}
+
 func startServer(t *testing.T, h Handler, lim Limits) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -85,12 +92,14 @@ func startServer(t *testing.T, h Handler, lim Limits) string {
 	}
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{name: "test", ln: ln, guard: NewGuard(lim), h: h, wg: &wg}
+	guard := NewGuard(lim)
+	s := &Server{name: "test", ln: ln, guard: guard, h: h, wg: &wg}
 	go s.Serve(ctx)
 	t.Cleanup(func() {
 		cancel()
 		ln.Close()
 		wg.Wait()
+		guard.Close()
 	})
 	return ln.Addr().String()
 }
@@ -154,7 +163,7 @@ func TestSocks5TCPAndUDP(t *testing.T) {
 	h := &socks5Handler{
 		users:  map[string]string{"user": "pass"},
 		out:    out,
-		guard:  NewGuard(lim),
+		guard:  newTestGuard(t, lim),
 		lim:    lim,
 		udpMgr: udpMgr,
 	}
@@ -247,7 +256,7 @@ func TestVLESS(t *testing.T) {
 		Type:      "vless",
 		Passwords: []string{testUUID},
 	}
-	vh, err := newVLESSHandler(lc, out, NewGuard(lim), lim, udpMgr)
+	vh, err := newVLESSHandler(lc, out, newTestGuard(t, lim), lim, udpMgr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +303,7 @@ func TestWebSocketUpgrade(t *testing.T) {
 
 	// 后端为 VLESS 处理
 	testUUID := "a5e18239-6523-446f-b258-2e06180632a7"
-	vh, _ := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, NewGuard(lim), lim, nil)
+	vh, _ := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, newTestGuard(t, lim), lim, nil)
 
 	// WebSocket 传输层包装
 	wsCfg := &WSConfig{Path: "/vless-ws"}
@@ -304,6 +313,7 @@ func TestWebSocketUpgrade(t *testing.T) {
 		if err != nil {
 			return
 		}
+		defer wsC.Close()
 		vh.handle(ctx, wsC)
 	}
 
@@ -396,7 +406,7 @@ func TestWSSLayered(t *testing.T) {
 	certFile, keyFile := selfSigned(t)
 
 	testUUID := "a5e18239-6523-446f-b258-2e06180632a7"
-	vh, _ := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, NewGuard(lim), lim, nil)
+	vh, _ := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, newTestGuard(t, lim), lim, nil)
 
 	wsCfg := &WSConfig{Path: "/wss-path"}
 	cl, _ := newCertLoader(certFile, keyFile)
@@ -412,6 +422,7 @@ func TestWSSLayered(t *testing.T) {
 		if err != nil {
 			return
 		}
+		defer wsC.Close()
 		vh.handle(ctx, wsC)
 	}
 
@@ -487,7 +498,7 @@ func TestWSSLayered(t *testing.T) {
 func TestRealityFallback(t *testing.T) {
 	echoTCP := startEchoTCP(t)
 	lim := testLimits()
-	guard := NewGuard(lim)
+	guard := newTestGuard(t, lim)
 
 	rh, err := newRealityHandler(&RealityConfig{
 		Dest:     echoTCP,
@@ -592,7 +603,7 @@ func TestVLESSFragmentedWSSUpgrade(t *testing.T) {
 	vh, err := newVLESSHandler(ListenerConfig{
 		Passwords: []string{testUUID},
 		Fallback:  fbAddr,
-	}, out, NewGuard(lim), lim, nil)
+	}, out, newTestGuard(t, lim), lim, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,7 +698,7 @@ func TestVLESSXUDP(t *testing.T) {
 	t.Cleanup(func() { udpMgr.Close() })
 
 	testUUID := "a5e18239-6523-446f-b258-2e06180632a7"
-	vh, err := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, NewGuard(lim), lim, udpMgr)
+	vh, err := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, newTestGuard(t, lim), lim, udpMgr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -838,7 +849,7 @@ func TestShadowsocksTCPAndUDP(t *testing.T) {
 		Method:   "aes-256-gcm",
 		Password: "test-ss-password-2026",
 	}
-	sh := newSSHandler(lc, out, NewGuard(lim), lim, udpMgr)
+	sh := newSSHandler(lc, out, newTestGuard(t, lim), lim, udpMgr)
 	srv := startServer(t, sh.handle, lim)
 
 	// 1. Shadowsocks TCP AEAD
@@ -972,10 +983,10 @@ func TestSubExportDirectIPWithDomainSNI(t *testing.T) {
 	cfg := &Config{
 		Listeners: []ListenerConfig{
 			{
-				Type:  "vless",
+				Type:   "vless",
 				Listen: ":443",
-				Users: map[string]string{"default": "f62e9241-9bb8-e7b9-a94f-f3a1c8c89ba6"},
-				TLS:   &TLSConfig{Cert: certPath},
+				Users:  map[string]string{"default": "f62e9241-9bb8-e7b9-a94f-f3a1c8c89ba6"},
+				TLS:    &TLSConfig{Cert: certPath},
 			},
 			{
 				Type:     "hysteria2",
@@ -1007,3 +1018,103 @@ func TestSubExportDirectIPWithDomainSNI(t *testing.T) {
 	}
 }
 
+func TestBuildProxyProtocolV1HeaderMixedFamily(t *testing.T) {
+	v4Src := &net.TCPAddr{IP: net.ParseIP("198.51.100.10"), Port: 12345}
+	v4Dst := &net.TCPAddr{IP: net.ParseIP("203.0.113.20"), Port: 443}
+	v6Src := &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 54321}
+	v6Dst := &net.TCPAddr{IP: net.ParseIP("2001:db8::2"), Port: 443}
+	mappedV4Src := &net.TCPAddr{IP: net.ParseIP("::ffff:198.51.100.10"), Port: 12345}
+
+	if got := string(buildProxyProtocolV1Header(v4Src, v4Dst)); got != "PROXY TCP4 198.51.100.10 203.0.113.20 12345 443\r\n" {
+		t.Fatalf("v4->v4 mismatch: got %q", got)
+	}
+	if got := string(buildProxyProtocolV1Header(mappedV4Src, v4Dst)); got != "PROXY TCP4 198.51.100.10 203.0.113.20 12345 443\r\n" {
+		t.Fatalf("mapped v4->v4 mismatch: got %q", got)
+	}
+	if got := string(buildProxyProtocolV1Header(v6Src, v6Dst)); got != "PROXY TCP6 2001:db8::1 2001:db8::2 54321 443\r\n" {
+		t.Fatalf("v6->v6 mismatch: got %q", got)
+	}
+	if got := string(buildProxyProtocolV1Header(v4Src, v6Dst)); got != "PROXY UNKNOWN\r\n" {
+		t.Fatalf("mixed v4->v6 must emit PROXY UNKNOWN, got %q", got)
+	}
+	if got := string(buildProxyProtocolV1Header(v6Src, v4Dst)); got != "PROXY UNKNOWN\r\n" {
+		t.Fatalf("mixed v6->v4 must emit PROXY UNKNOWN, got %q", got)
+	}
+	if got := string(buildProxyProtocolV1Header(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}, v4Dst)); got != "PROXY UNKNOWN\r\n" {
+		t.Fatalf("non-TCPAddr must emit PROXY UNKNOWN, got %q", got)
+	}
+}
+
+func TestReadBoundedHTTPRequestLimitsAndBodies(t *testing.T) {
+	// 1. GET with trailing pipelined/WS bytes left untouched in br
+	rawGet := "GET /ws HTTP/1.1\r\nHost: example.com\r\n\r\nTRAILING_FRAME"
+	brGet := bufio.NewReaderSize(strings.NewReader(rawGet), 64)
+	req, err := readBoundedHTTPRequest(brGet, 32*1024)
+	if err != nil {
+		t.Fatalf("GET parse failed: %v", err)
+	}
+	if req.URL.Path != "/ws" {
+		t.Fatalf("unexpected path: %q", req.URL.Path)
+	}
+	rest, _ := io.ReadAll(brGet)
+	if string(rest) != "TRAILING_FRAME" {
+		t.Fatalf("trailing bytes corrupted: got %q", string(rest))
+	}
+
+	// 2. POST with Content-Length preserves exact body + leaves pipelined request untouched in br
+	rawPost := "POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 11\r\n\r\nhello worldNEXT_REQ"
+	brPost := bufio.NewReaderSize(strings.NewReader(rawPost), 64)
+	reqPost, err := readBoundedHTTPRequest(brPost, 32*1024)
+	if err != nil {
+		t.Fatalf("POST parse failed: %v", err)
+	}
+	bodyBytes, err := io.ReadAll(reqPost.Body)
+	if err != nil || string(bodyBytes) != "hello world" {
+		t.Fatalf("POST body mismatch: got %q err=%v", string(bodyBytes), err)
+	}
+	afterBody, _ := io.ReadAll(brPost)
+	if string(afterBody) != "NEXT_REQ" {
+		t.Fatalf("pipelined bytes after Content-Length body lost: got %q", string(afterBody))
+	}
+
+	// 3. POST with Transfer-Encoding: chunked decodes cleanly and round-trips through req.Write
+	rawChunked := "POST /chunked HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\nAFTER_CHUNK"
+	brChunked := bufio.NewReaderSize(strings.NewReader(rawChunked), 64)
+	reqChunked, err := readBoundedHTTPRequest(brChunked, 32*1024)
+	if err != nil {
+		t.Fatalf("chunked POST parse failed: %v", err)
+	}
+	var written bytes.Buffer
+	if err := reqChunked.Write(&written); err != nil {
+		t.Fatalf("chunked req.Write failed: %v", err)
+	}
+	reparsed, err := http.ReadRequest(bufio.NewReader(&written))
+	if err != nil {
+		t.Fatalf("reparse written chunked request failed: %v", err)
+	}
+	gotChunkedBody, err := io.ReadAll(reparsed.Body)
+	if err != nil || string(gotChunkedBody) != "hello world" {
+		t.Fatalf("chunked round-trip body mismatch: got %q err=%v", string(gotChunkedBody), err)
+	}
+	afterChunk, _ := io.ReadAll(brChunked)
+	if string(afterChunk) != "AFTER_CHUNK" {
+		t.Fatalf("bytes after chunked body lost: got %q", string(afterChunk))
+	}
+
+	// 4. Oversized multi-line headers (> 32 KiB) rejected with errHTTPHeaderTooLarge
+	var bigHdr strings.Builder
+	bigHdr.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n")
+	for i := 0; i < 400; i++ {
+		bigHdr.WriteString("X-Pad: " + strings.Repeat("A", 100) + "\r\n")
+	}
+	bigHdr.WriteString("\r\n")
+	if _, err := readBoundedHTTPRequest(bufio.NewReaderSize(strings.NewReader(bigHdr.String()), 8192), 32*1024); err != errHTTPHeaderTooLarge {
+		t.Fatalf("expected errHTTPHeaderTooLarge for multi-line >32KiB header, got %v", err)
+	}
+
+	// 5. Single >32 KiB line without newline rejected immediately
+	noNL := "GET /" + strings.Repeat("B", 40*1024)
+	if _, err := readBoundedHTTPRequest(bufio.NewReaderSize(strings.NewReader(noNL), 8192), 32*1024); err != errHTTPHeaderTooLarge {
+		t.Fatalf("expected errHTTPHeaderTooLarge for single >32KiB line, got %v", err)
+	}
+}

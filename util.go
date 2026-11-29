@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
@@ -8,16 +9,101 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httputil"
 	"net/netip"
 	"strconv"
 )
 
+const defaultMaxHTTPHeaderBytes int64 = 32 * 1024
+
 func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
 
 var (
-	errBadAddr       = errors.New("bad address format")
-	errBufferTooSmall = errors.New("buffer too small")
+	errBadAddr            = errors.New("bad address format")
+	errBufferTooSmall     = errors.New("buffer too small")
+	errHTTPHeaderTooLarge = errors.New("http header exceeds max size")
 )
+
+// readBoundedHTTPRequest 从 br 中有界读取 HTTP 请求头（总字节数 <= maxHeaderBytes），
+// 防止恶意超长请求头/缺失 CRLF 导致 OOM，同时保留 br 上零丢字节的 Body 续读能力（支持 Content-Length 与 chunked）。
+func readBoundedHTTPRequest(br *bufio.Reader, maxHeaderBytes int64) (*http.Request, error) {
+	if maxHeaderBytes <= 0 {
+		maxHeaderBytes = defaultMaxHTTPHeaderBytes
+	}
+	hdrBuf := make([]byte, 0, 1024)
+	var total int64
+	for {
+		var lineLen int64
+		for {
+			frag, err := br.ReadSlice('\n')
+			if len(frag) > 0 {
+				total += int64(len(frag))
+				lineLen += int64(len(frag))
+				if total > maxHeaderBytes {
+					return nil, errHTTPHeaderTooLarge
+				}
+				hdrBuf = append(hdrBuf, frag...)
+			}
+			if err == nil {
+				break
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			return nil, err
+		}
+		// HTTP 头部结束空行："\r\n" 或 "\n"
+		if (lineLen == 2 && hdrBuf[len(hdrBuf)-2] == '\r' && hdrBuf[len(hdrBuf)-1] == '\n') ||
+			(lineLen == 1 && hdrBuf[len(hdrBuf)-1] == '\n') {
+			break
+		}
+	}
+
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(hdrBuf)))
+	if err != nil {
+		return nil, err
+	}
+	if len(req.TransferEncoding) > 0 {
+		req.Body = io.NopCloser(&chunkedBodyReader{
+			cr:          httputil.NewChunkedReader(br),
+			br:          br,
+			maxTrailers: 4096,
+		})
+	} else if req.ContentLength > 0 {
+		req.Body = io.NopCloser(io.LimitReader(br, req.ContentLength))
+	}
+	return req, nil
+}
+
+type chunkedBodyReader struct {
+	cr          io.Reader
+	br          *bufio.Reader
+	maxTrailers int64
+	done        bool
+}
+
+func (r *chunkedBodyReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	n, err := r.cr.Read(p)
+	if errors.Is(err, io.EOF) {
+		r.done = true
+		var consumed int64
+		for consumed < r.maxTrailers {
+			line, lErr := r.br.ReadSlice('\n')
+			consumed += int64(len(line))
+			if lErr != nil && !errors.Is(lErr, bufio.ErrBufferFull) {
+				break
+			}
+			if lErr == nil && ((len(line) == 2 && line[0] == '\r' && line[1] == '\n') || (len(line) == 1 && line[0] == '\n')) {
+				break
+			}
+		}
+	}
+	return n, err
+}
 
 // readAddr 从流中解析 SOCKS5 / Trojan / VLESS 格式的目标地址：ATYP + ADDR + PORT
 func readAddr(r io.Reader) (host string, port int, err error) {
@@ -150,18 +236,27 @@ func containsFold(s, substr string) bool {
 }
 
 // buildProxyProtocolV1Header 构造 PROXY protocol v1 头部（ASCII 字符串），
-// 将真实客户端 IP/Port 透传给后端 Nginx/Caddy，防止日志全为 127.0.0.1
+// 将真实客户端 IP/Port 透传给后端 Nginx/Caddy，防止日志全为 127.0.0.1；地址族不一致时返回 PROXY UNKNOWN。
 func buildProxyProtocolV1Header(src, dst net.Addr) []byte {
 	sTCP, sOK := src.(*net.TCPAddr)
 	dTCP, dOK := dst.(*net.TCPAddr)
-	if !sOK || !dOK {
+	if !sOK || !dOK || sTCP == nil || dTCP == nil || sTCP.IP == nil || dTCP.IP == nil {
 		return []byte("PROXY UNKNOWN\r\n")
 	}
-	proto := "TCP4"
-	if sTCP.IP.To4() == nil {
-		proto = "TCP6"
+	s4 := sTCP.IP.To4()
+	d4 := dTCP.IP.To4()
+	if (s4 != nil) != (d4 != nil) {
+		return []byte("PROXY UNKNOWN\r\n")
 	}
-	header := fmt.Sprintf("PROXY %s %s %s %d %d\r\n", proto, sTCP.IP.String(), dTCP.IP.String(), sTCP.Port, dTCP.Port)
+	proto := "TCP6"
+	srcIP := sTCP.IP.String()
+	dstIP := dTCP.IP.String()
+	if s4 != nil {
+		proto = "TCP4"
+		srcIP = s4.String()
+		dstIP = d4.String()
+	}
+	header := fmt.Sprintf("PROXY %s %s %s %d %d\r\n", proto, srcIP, dstIP, sTCP.Port, dTCP.Port)
 	return []byte(header)
 }
 

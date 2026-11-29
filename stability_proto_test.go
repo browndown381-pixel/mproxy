@@ -17,8 +17,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1361,5 +1363,699 @@ func TestGenerateClientConfigsClashHy2DirectAndPortHop(t *testing.T) {
 	}
 	if portHopNode["server"] != "198.51.100.42" || int(portHopNode["port"].(float64)) != 8443 {
 		t.Fatalf("unexpected Hy2-PortHop-1 endpoint: %+v", portHopNode)
+	}
+}
+
+// P0-4 回归测试：阻断预认证嵌套 WS-in-WS 递归炸弹，并禁止 Reality / 已配 WS 传输层的 VLESS 接受宽松内联 WS 升级
+func TestVLESSStopRecursiveWSInWSBombAndRealityDisallowsWS(t *testing.T) {
+	lim := testLimits()
+	lim.HandshakeTimeout.Duration = time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+
+	const testUUID = "a5e18239-6523-446f-b258-2e06180632a7"
+	wsUpgradeReq := "GET /ws HTTP/1.1\r\n" +
+		"Host: example.com\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Version: 13\r\n\r\n"
+
+	// (a) 单端口 VLESS-TLS 允许外层 1 次升级，但在 WS 帧内部再次发送 HTTP Upgrade: websocket 必须立即断开（绝不返回第二个 101 或递归）
+	vhSingle, err := newVLESSHandler(ListenerConfig{
+		Type:      "vless",
+		Passwords: []string{testUUID},
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vhSingle.allowWSUpgrade {
+		t.Fatal("expected single-port non-Reality non-WS VLESS handler to have allowWSUpgrade=true")
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer c2.Close()
+		vhSingle.handle(context.Background(), c2)
+	}()
+
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c1.Write([]byte(wsUpgradeReq)); err != nil {
+		t.Fatalf("write outer WS upgrade: %v", err)
+	}
+	br := bufio.NewReaderSize(c1, 4096)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 101 {
+		t.Fatalf("outer WS upgrade failed: err=%v resp=%v", err, resp)
+	}
+
+	// 在 WS 帧内部注入第二个 HTTP Upgrade: websocket 请求（WS-in-WS 炸弹）
+	nestedFrame := buildMaskedWSFrame(0x02, []byte(wsUpgradeReq), [4]byte{0xde, 0xad, 0xbe, 0xef})
+	if _, err := c1.Write(nestedFrame); err != nil {
+		t.Fatalf("write nested WS-in-WS frame: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		_ = c1.Close()
+		t.Fatal("handler did not terminate promptly on pre-auth nested WS-in-WS frame")
+	}
+	// 客户端不应收到嵌套的 101 响应帧
+	op, payload, rErr := readServerWSFrame(br)
+	if rErr == nil && op == 0x02 && bytes.Contains(payload, []byte("101 Switching Protocols")) {
+		t.Fatalf("server accepted nested WS-in-WS upgrade! payload=%q", payload)
+	}
+
+	// (b) Reality 监听器与已配 WS 传输层的 VLESS 处理器必须关闭内联 allowWSUpgrade
+	vhReality, err := newVLESSHandler(ListenerConfig{
+		Type:      "vless",
+		Passwords: []string{testUUID},
+		Reality:   &RealityConfig{Dest: "www.microsoft.com:443"},
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vhReality.allowWSUpgrade {
+		t.Fatal("Reality VLESS handler must have allowWSUpgrade=false")
+	}
+	vhWS, err := newVLESSHandler(ListenerConfig{
+		Type:      "vless",
+		Passwords: []string{testUUID},
+		Transport: &TransportConfig{Type: "ws", WS: &WSConfig{Path: "/secret"}},
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vhWS.allowWSUpgrade {
+		t.Fatal("WS-transport VLESS handler must have allowWSUpgrade=false")
+	}
+
+	// 向 Reality VLESS 发送 HTTP Upgrade: websocket 绝不可回复 101 Switching Protocols
+	r1, r2 := net.Pipe()
+	defer r1.Close()
+	rDone := make(chan struct{})
+	go func() {
+		defer close(rDone)
+		defer r2.Close()
+		vhReality.handle(context.Background(), r2)
+	}()
+	_ = r1.SetDeadline(time.Now().Add(time.Second))
+	_, _ = r1.Write([]byte(wsUpgradeReq))
+	got, _ := io.ReadAll(r1)
+	<-rDone
+	if bytes.Contains(got, []byte("101 Switching Protocols")) {
+		t.Fatalf("Reality VLESS unexpectedly upgraded permissive WS: %q", got)
+	}
+}
+
+// P2-6 回归测试：VLESS XUDP 对不支持的 Mux.Cool TCP (netType=0x01) 回发 SessionStatusEnd+OptionError (0x03/0x02) 并保持帧同步，
+// 且多路会话表上限 4096 自动 LRU 驱逐并回收 UDPManager 会话
+func TestVLESSXUDPSessionCapAndUnsupportedTCPError(t *testing.T) {
+	_, echoUDP := startEchoUDP(t)
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+	udpMgr := NewUDPManager(out, 30*time.Second)
+	t.Cleanup(udpMgr.Close)
+
+	const testUUID = "a5e18239-6523-446f-b258-2e06180632a7"
+	uBytes, _ := parseUUID(testUUID)
+	vh, err := newVLESSHandler(ListenerConfig{Passwords: []string{testUUID}}, out, guard, lim, udpMgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, vh.handle, lim)
+
+	h, pStr, _ := net.SplitHostPort(echoUDP)
+	var pn int
+	for _, ch := range pStr {
+		pn = pn*10 + int(ch-'0')
+	}
+
+	// (a) 发送 Mux.Cool TCP New 帧（含 OptionData 载荷）紧接正常 UDP 帧：验证收到 0x03+0x02 错误终止帧且后续 UDP 正常回显
+	{
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+
+		var req bytes.Buffer
+		req.WriteByte(0x00)
+		req.Write(uBytes[:])
+		req.Write([]byte{0x00, 0x03}) // addonLen=0, cmd=XUDP
+
+		// Frame 1: Unsupported TCP (netType=0x01, sessID=0x0042) with OptionData payload
+		tcpMeta := []byte{0x00, 0x42, 0x01, 0x01, 0x01}
+		tcpMeta = appendVLESSAddr(tcpMeta, "127.0.0.1", 80)
+		tcpPayload := []byte("unsupported-mux-tcp-data")
+		_ = binary.Write(&req, binary.BigEndian, uint16(len(tcpMeta)))
+		req.Write(tcpMeta)
+		_ = binary.Write(&req, binary.BigEndian, uint16(len(tcpPayload)))
+		req.Write(tcpPayload)
+
+		// Frame 2: Valid UDP (netType=0x02, sessID=0x0043) immediately following on same stream
+		udpMeta := []byte{0x00, 0x43, 0x01, 0x01, 0x02}
+		udpMeta = appendVLESSAddr(udpMeta, h, pn)
+		udpPayload := []byte("still-synced-udp")
+		_ = binary.Write(&req, binary.BigEndian, uint16(len(udpMeta)))
+		req.Write(udpMeta)
+		_ = binary.Write(&req, binary.BigEndian, uint16(len(udpPayload)))
+		req.Write(udpPayload)
+
+		if _, err := c.Write(req.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+
+		var vResp [2]byte
+		if _, err := io.ReadFull(c, vResp[:]); err != nil || vResp != [2]byte{0, 0} {
+			t.Fatalf("vless xudp resp err=%v resp=%v", err, vResp)
+		}
+		var endFrame [6]byte
+		if _, err := io.ReadFull(c, endFrame[:]); err != nil {
+			t.Fatalf("read TCP error endFrame failed: %v", err)
+		}
+		wantEnd := [6]byte{0x00, 0x04, 0x00, 0x42, 0x03, 0x02}
+		if endFrame != wantEnd {
+			t.Fatalf("expected SessionStatusEnd+OptionError %x, got %x", wantEnd, endFrame)
+		}
+
+		// 验证紧随其后的 UDP 帧依然帧同步并正常回显
+		var rMetaLen uint16
+		if err := binary.Read(c, binary.BigEndian, &rMetaLen); err != nil {
+			t.Fatalf("read udp resp meta len: %v", err)
+		}
+		rMeta := make([]byte, rMetaLen)
+		if _, err := io.ReadFull(c, rMeta); err != nil {
+			t.Fatal(err)
+		}
+		var rPayLen uint16
+		if err := binary.Read(c, binary.BigEndian, &rPayLen); err != nil {
+			t.Fatal(err)
+		}
+		rPay := make([]byte, rPayLen)
+		if _, err := io.ReadFull(c, rPay); err != nil {
+			t.Fatal(err)
+		}
+		if string(rPay) != string(udpPayload) {
+			t.Fatalf("subsequent UDP echo mismatch: got %q, want %q", rPay, udpPayload)
+		}
+		_ = c.Close()
+		deadlineA := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadlineA) && udpMgr.activeSess.Load() > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if rem := udpMgr.activeSess.Load(); rem != 0 {
+			t.Fatalf("expected 0 active UDP sessions after part (a) close, got %d", rem)
+		}
+	}
+
+	// (b) 超过 vlessXUDPMaxSessions (4096) 个不同 sessID 必须触发有界 LRU 驱逐且不泄漏 UDPManager 会话
+	{
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+
+		// 启动读端排空回显帧避免 TCP 写阻塞
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = io.Copy(io.Discard, c)
+		}()
+
+		var hdr []byte
+		hdr = append(hdr, 0x00)
+		hdr = append(hdr, uBytes[:]...)
+		hdr = append(hdr, 0x00, 0x03)
+		if _, err := c.Write(hdr); err != nil {
+			t.Fatal(err)
+		}
+
+		const totalSessions = vlessXUDPMaxSessions + 64
+		var batch bytes.Buffer
+		for i := 1; i <= totalSessions; i++ {
+			id := uint16(i)
+			meta := []byte{byte(id >> 8), byte(id), 0x01, 0x01, 0x02}
+			meta = appendVLESSAddr(meta, h, pn)
+			msg := []byte("x")
+			_ = binary.Write(&batch, binary.BigEndian, uint16(len(meta)))
+			batch.Write(meta)
+			_ = binary.Write(&batch, binary.BigEndian, uint16(len(msg)))
+			batch.Write(msg)
+			if batch.Len() >= 32*1024 || i == totalSessions {
+				if _, err := c.Write(batch.Bytes()); err != nil {
+					t.Fatalf("write xudp batch at %d: %v", i, err)
+				}
+				batch.Reset()
+			}
+		}
+
+		// 等待最后一个 sessID 处理完成（短轮询 activeSess 达到稳态），校验始终 <= vlessXUDPMaxSessions
+		time.Sleep(150 * time.Millisecond)
+		if active := udpMgr.activeSess.Load(); active > vlessXUDPMaxSessions {
+			t.Fatalf("XUDP active sessions exceeded cap %d: got %d", vlessXUDPMaxSessions, active)
+		}
+
+		_ = c.Close()
+		<-readDone
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && udpMgr.activeSess.Load() > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if rem := udpMgr.activeSess.Load(); rem != 0 {
+			t.Fatalf("expected 0 active UDP sessions after XUDP close, got %d", rem)
+		}
+	}
+}
+
+// P1-5 回归测试：Shadowsocks 重放表仅在 AEAD 解密成功后写入（伪造包洪泛绝不驱逐合法盐值），且 TCP 认证失败立即归还缓冲并在短窗口内退出
+func TestShadowsocksPostAEADReplayNotPollutedAndShortAuthFailDrain(t *testing.T) {
+	_, echoUDP := startEchoUDP(t)
+	lim := testLimits()
+	lim.IdleTimeout.Duration = 5 * time.Minute // 故意设长空闲超时验证不会傻等 5 分钟
+	lim.HandshakeTimeout.Duration = 2 * time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+	udpMgr := NewUDPManager(out, 5*time.Second)
+	t.Cleanup(udpMgr.Close)
+
+	sh := newSSHandler(ListenerConfig{
+		Type:     "shadowsocks",
+		Method:   "aes-256-gcm",
+		Password: "replay-hardening-pw",
+	}, out, guard, lim, udpMgr)
+	// 使用小容量重放表 (max=16) 放大测试伪造包污染驱逐场景
+	sh.replay = newReplayFilter(16)
+
+	uLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uLn.Close()
+
+	// (a) UDP：先投递 1 个合法认证包记录 validSalt，再洪泛 100 个 (> 2*16) 伪造盐值坏包，验证 validSalt 未被驱逐且重放仍被拦截
+	clientUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientUDP.Close()
+	cAddr := *clientUDP.LocalAddr().(*net.UDPAddr)
+
+	validSalt := make([]byte, len(sh.key))
+	_, _ = rand.Read(validSalt)
+	aead := newGCM(sh.key, validSalt)
+	var nonce [12]byte
+	validPlain := append(addrBytes(t, echoUDP), []byte("valid-ss-udp")...)
+	validPkt := aead.Seal(append([]byte(nil), validSalt...), nonce[:], validPlain, nil)
+
+	sendToHandler := func(raw []byte) {
+		bp := udpBufPool.Get().(*[]byte)
+		copy(*bp, raw)
+		pkt := ssUDPPacketPool.Get().(*ssUDPPacket)
+		pkt.buf = bp
+		pkt.n = len(raw)
+		pkt.clientAddr = cAddr
+		sh.handleUDPPacket(context.Background(), uLn, pkt)
+	}
+
+	sendToHandler(validPkt)
+	rbuf := make([]byte, 2048)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := clientUDP.ReadFromUDP(rbuf); err != nil {
+		t.Fatalf("expected valid SS UDP echo before spoof flood: %v", err)
+	}
+	if !sh.replay.contains(validSalt) {
+		t.Fatal("expected validSalt to be recorded in replayFilter after AEAD Open succeeded")
+	}
+
+	// 洪泛 100 个随机盐值伪造包（若解密前就插入，16*2=32 个即可清空双代重放表！）
+	for i := 0; i < 100; i++ {
+		spoof := make([]byte, len(sh.key)+ssTag+16)
+		_, _ = rand.Read(spoof)
+		sendToHandler(spoof)
+	}
+	if !sh.replay.contains(validSalt) {
+		t.Fatal("spoofed unauthenticated UDP packets polluted and evicted validSalt from replayFilter!")
+	}
+
+	// 重放 validPkt 必须被静默丢弃（收不到回显）
+	sendToHandler(validPkt)
+	_ = clientUDP.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, err := clientUDP.ReadFromUDP(rbuf); err == nil {
+		t.Fatalf("replayed valid SS UDP packet was NOT rejected after spoof flood (got %d bytes)", n)
+	}
+
+	// (b) TCP：伪造坏包不得写入 TCP ssConn 重放表，且认证失败后短窗口 (<=2s) 退出而不是挂起 5 分钟
+	tcpRF := newReplayFilter(16)
+	badSalt := make([]byte, len(sh.key))
+	_, _ = rand.Read(badSalt)
+	p1, p2 := net.Pipe()
+	sc := newSSConn(p1, sh.key, tcpRF)
+	go func() {
+		badChunk := make([]byte, len(sh.key)+2+ssTag)
+		copy(badChunk, badSalt)
+		_, _ = p2.Write(badChunk)
+	}()
+	if _, err := sc.Read(make([]byte, 64)); !errors.Is(err, errSSAuth) {
+		t.Fatalf("expected errSSAuth on forged TCP chunk, got %v", err)
+	}
+	if tcpRF.contains(badSalt) {
+		t.Fatal("forged TCP packet must NOT pollute replayFilter before AEAD verification")
+	}
+	sc.releaseBuffers()
+	if sc.rbuf != nil || sc.wbuf != nil {
+		t.Fatal("releaseBuffers() must immediately nil rbuf and wbuf")
+	}
+	_ = sc.Close()
+	_ = p2.Close()
+
+	// 验证 ssHandler.handle 在 5m IdleTimeout 下遇到静默停顿的非法连接时于 ~2s 内退出
+	s1, s2 := net.Pipe()
+	defer s1.Close()
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		defer s2.Close()
+		sh.handle(context.Background(), s2)
+	}()
+	badInit := make([]byte, len(sh.key)+2+ssTag)
+	_, _ = rand.Read(badInit)
+	if _, err := s1.Write(badInit); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("SS auth-fail drain took too long (%v), expected <=2s cap", elapsed)
+		}
+	case <-time.After(4500 * time.Millisecond):
+		_ = s1.Close()
+		t.Fatal("SS auth-fail drain hung instead of capping at <=2s")
+	}
+}
+
+// P1-8 & P0-4 回归测试：HTTP 代理禁止把后续管线化请求里的 Proxy-Authorization 泄露给上游、保持 req.Write 截止时间防慢速 POST 挂死、拒绝 >32 KiB 头部，并验证 CONNECT 正常
+func TestHTTPProxyNoPipelinedCredentialLeakAndSlowPostDeadline(t *testing.T) {
+	// 捕获上游收到的所有原始字节，直到收到客户端写端关闭 (EOF)
+	var upMu sync.Mutex
+	var captured bytes.Buffer
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upLn.Close() })
+	go func() {
+		for {
+			c, err := upLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				data, _ := io.ReadAll(conn) // 依赖代理调用 closeWrite(up) 才能立即返回 EOF
+				upMu.Lock()
+				captured.Reset()
+				captured.Write(data)
+				upMu.Unlock()
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\norigin-ok"))
+			}(c)
+		}
+	}()
+
+	lim := testLimits()
+	lim.HandshakeTimeout.Duration = 250 * time.Millisecond
+	lim.IdleTimeout.Duration = 5 * time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+
+	hh := &httpHandler{
+		users: map[string]string{"alice": "supersecret"},
+		out:   out,
+		guard: guard,
+		lim:   lim,
+	}
+	srv := startServer(t, hh.handle, lim)
+	authVal := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:supersecret"))
+
+	// (a) 管线化明文 HTTP 请求：第一条 POST 后紧跟携带 Proxy-Authorization 的第二条请求，上游绝不可收到任何第二条请求或凭据
+	{
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+
+		upAddr := upLn.Addr().String()
+		pipelined := "POST http://" + upAddr + "/first HTTP/1.1\r\n" +
+			"Host: " + upAddr + "\r\n" +
+			"Proxy-Authorization: " + authVal + "\r\n" +
+			"Content-Length: 10\r\n\r\n" +
+			"first-body" +
+			"GET http://" + upAddr + "/second HTTP/1.1\r\n" +
+			"Host: " + upAddr + "\r\n" +
+			"Proxy-Authorization: " + authVal + "\r\n\r\n"
+		if _, err := c.Write([]byte(pipelined)); err != nil {
+			t.Fatal(err)
+		}
+		respBytes, err := io.ReadAll(c)
+		if err != nil {
+			t.Fatalf("read proxy HTTP response failed: %v", err)
+		}
+		if !strings.Contains(string(respBytes), "200 OK") || !strings.Contains(string(respBytes), "origin-ok") {
+			t.Fatalf("unexpected HTTP proxy response: %q", string(respBytes))
+		}
+
+		upMu.Lock()
+		gotUp := captured.String()
+		upMu.Unlock()
+		if !strings.Contains(gotUp, "POST /first HTTP/1.1") || !strings.Contains(gotUp, "first-body") {
+			t.Fatalf("upstream did not receive expected first POST request: %q", gotUp)
+		}
+		if strings.Contains(strings.ToLower(gotUp), "proxy-authorization") || strings.Contains(gotUp, "supersecret") || strings.Contains(gotUp, "/second") {
+			t.Fatalf("CREDENTIAL LEAK! Upstream received pipelined request or Proxy-Authorization: %q", gotUp)
+		}
+	}
+
+	// (b) 慢速 POST Body 攻击：声明 Content-Length: 65536 后停顿，必须在 HandshakeTimeout (~250ms) 内超时退出而不挂死
+	{
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		upAddr := upLn.Addr().String()
+		slowPost := "POST http://" + upAddr + "/slow HTTP/1.1\r\n" +
+			"Host: " + upAddr + "\r\n" +
+			"Proxy-Authorization: " + authVal + "\r\n" +
+			"Content-Length: 65536\r\n\r\n"
+		start := time.Now()
+		if _, err := c.Write([]byte(slowPost)); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.ReadAll(c)
+		if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+			t.Fatalf("HTTP proxy slow-POST hung too long (%v), expected ~250ms HandshakeTimeout", elapsed)
+		}
+	}
+
+	// (c) 超大 >32 KiB 请求头立即关闭拒绝
+	{
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		var huge strings.Builder
+		huge.WriteString("GET http://" + upLn.Addr().String() + "/ HTTP/1.1\r\nHost: example.com\r\n")
+		for i := 0; i < 400; i++ {
+			huge.WriteString("X-Pad: " + strings.Repeat("H", 100) + "\r\n")
+		}
+		huge.WriteString("\r\n")
+		_, _ = c.Write([]byte(huge.String()))
+		resp, _ := io.ReadAll(c)
+		if len(resp) != 0 {
+			t.Fatalf("expected immediate close on >32KiB HTTP proxy header, got %q", resp)
+		}
+	}
+
+	// (d) CONNECT 隧道正常互通
+	{
+		echoTCP := startEchoTCP(t)
+		c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		connReq := "CONNECT " + echoTCP + " HTTP/1.1\r\n" +
+			"Host: " + echoTCP + "\r\n" +
+			"Proxy-Authorization: " + authVal + "\r\n\r\n"
+		if _, err := c.Write([]byte(connReq)); err != nil {
+			t.Fatal(err)
+		}
+		cbr := bufio.NewReader(c)
+		line, err := cbr.ReadString('\n')
+		if err != nil || !strings.Contains(line, "200") {
+			t.Fatalf("CONNECT failed: line=%q err=%v", line, err)
+		}
+		for {
+			l, err := cbr.ReadString('\n')
+			if err != nil || l == "\r\n" {
+				break
+			}
+		}
+		expectEcho(t, c, "hello-http-connect")
+	}
+}
+
+// P2-6 回归测试：Trojan doFallback 开启 PROXY protocol v1 时以有界写截止时间发送有效头并完成回落
+func TestTrojanDoFallbackProxyProtocolWriteDeadline(t *testing.T) {
+	fbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fbLn.Close() })
+	gotCh := make(chan string, 1)
+	go func() {
+		c, err := fbLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		b, _ := io.ReadAll(c)
+		gotCh <- string(b)
+	}()
+
+	lim := testLimits()
+	lim.HandshakeTimeout.Duration = time.Second
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+
+	th, err := newTrojanHandler(ListenerConfig{
+		Type:                  "trojan",
+		Passwords:             []string{"trojan-fb-pw"},
+		Fallback:              fbLn.Addr().String(),
+		FallbackProxyProtocol: true,
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, th.handle, lim)
+
+	c, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte("GET /probe HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	_ = c.Close()
+
+	select {
+	case got := <-gotCh:
+		if !strings.HasPrefix(got, "PROXY TCP4 127.0.0.1 127.0.0.1 ") || !strings.Contains(got, "GET /probe HTTP/1.1") {
+			t.Fatalf("unexpected Trojan fallback PROXY v1 payload: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Trojan fallback PROXY v1 payload")
+	}
+}
+
+// P2-6 回归测试：SOCKS5 UDP ASSOCIATE 遇到客户端 NAT 重绑时立即清除旧会话，且控制连接关闭时按先关 udpLn 再 RemoveSession 干净回收零残留
+func TestSocks5UDPAssociateNATRebindAndCleanSessionRemoval(t *testing.T) {
+	_, echoUDP := startEchoUDP(t)
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(guard.Close)
+	udpMgr := NewUDPManager(out, 30*time.Second)
+	t.Cleanup(udpMgr.Close)
+
+	h := &socks5Handler{
+		out:    out,
+		guard:  guard,
+		lim:    lim,
+		udpMgr: udpMgr,
+	}
+	srv := startServer(t, h.handle, lim)
+
+	ctrl, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ctrl.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = ctrl.Write([]byte{5, 1, 0})
+	mRep := make([]byte, 2)
+	if _, err := io.ReadFull(ctrl, mRep); err != nil || mRep[1] != 0 {
+		t.Fatalf("socks5 method neg failed: %v %v", mRep, err)
+	}
+	_, _ = ctrl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	uRep := make([]byte, 10)
+	if _, err := io.ReadFull(ctrl, uRep); err != nil || uRep[1] != 0 {
+		t.Fatalf("socks5 udp associate failed: %v %v", uRep, err)
+	}
+	bndIP := net.IP(uRep[4:8]).String()
+	bndPort := int(binary.BigEndian.Uint16(uRep[8:10]))
+	srvUDPAddr, _ := net.ResolveUDPAddr("udp", hostPort(bndIP, bndPort))
+
+	sendAndExpect := func(u *net.UDPConn, msg string) {
+		t.Helper()
+		pkt := append(append([]byte{0, 0, 0}, addrBytes(t, echoUDP)...), []byte(msg)...)
+		if _, err := u.WriteToUDP(pkt, srvUDPAddr); err != nil {
+			t.Fatalf("WriteToUDP: %v", err)
+		}
+		rb := make([]byte, 2048)
+		_ = u.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := u.ReadFromUDP(rb)
+		if err != nil || n < 10 || string(rb[10:n]) != msg {
+			t.Fatalf("UDP echo mismatch: n=%d got=%q want=%q err=%v", n, rb[min(10, n):n], msg, err)
+		}
+	}
+
+	u1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u1.Close()
+	sendAndExpect(u1, "before-nat-rebind")
+	if got := udpMgr.activeSess.Load(); got != 1 {
+		t.Fatalf("expected 1 active UDP session after u1, got %d", got)
+	}
+
+	// 模拟 NAT 源端口重绑：使用不同本地 UDP 端口 u2 发送数据，旧会话 socks5:<u1> 必须被立即清除，活跃会话数仍为 1
+	u2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u2.Close()
+	sendAndExpect(u2, "after-nat-rebind")
+	if got := udpMgr.activeSess.Load(); got != 1 {
+		t.Fatalf("expected old NAT session evicted so activeSess==1, got %d", got)
+	}
+
+	// 关闭 TCP 控制连接后，先关闭 udpLn 并等读协程退出，再移除 u2 会话，活跃会话数必须彻底归零
+	_ = ctrl.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && udpMgr.activeSess.Load() > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := udpMgr.activeSess.Load(); got != 0 {
+		t.Fatalf("expected 0 active UDP sessions after TCP control close, got %d", got)
 	}
 }

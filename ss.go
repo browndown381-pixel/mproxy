@@ -122,21 +122,39 @@ func newReplayFilter(max int) *replayFilter {
 	}
 }
 
-func (f *replayFilter) seen(salt []byte) bool {
+func (f *replayFilter) contains(salt []byte) bool {
+	if f == nil {
+		return false
+	}
+	k := string(salt)
+	f.mu.Lock()
+	_, ok := f.cur[k]
+	if !ok {
+		_, ok = f.prev[k]
+	}
+	f.mu.Unlock()
+	return ok
+}
+
+// addIfAbsent 原子检查并记录已通过 AEAD 认证的盐值；仅在首次插入成功时返回 true，并发重放返回 false
+func (f *replayFilter) addIfAbsent(salt []byte) bool {
+	if f == nil {
+		return true
+	}
 	k := string(salt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.cur[k]; ok {
-		return true
+		return false
 	}
 	if _, ok := f.prev[k]; ok {
-		return true
+		return false
 	}
 	if len(f.cur) >= f.max {
 		f.prev, f.cur = f.cur, make(map[string]struct{}, f.max)
 	}
 	f.cur[k] = struct{}{}
-	return false
+	return true
 }
 
 // ssConn 服务端 Shadowsocks TCP AEAD 连接包装（读写缓冲由 sync.Pool 复用，Close 安全归还）
@@ -186,25 +204,30 @@ func (c *ssConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	rb := *c.rbuf
-	if c.dec == nil {
+	dec := c.dec
+	nonce := c.dnonce
+	var pendingSalt [32]byte
+	firstChunk := dec == nil
+	if firstChunk {
 		salt := rb[:len(c.key)]
 		if _, err := io.ReadFull(c.Conn, salt); err != nil {
 			return 0, err
 		}
-		if c.replay.seen(salt) {
+		if c.replay != nil && c.replay.contains(salt) {
 			return 0, errSSAuth
 		}
-		c.dec = newGCM(c.key, salt)
+		copy(pendingSalt[:len(c.key)], salt)
+		dec = newGCM(c.key, salt)
 	}
 	lb := rb[:2+ssTag]
 	if _, err := io.ReadFull(c.Conn, lb); err != nil {
 		return 0, err
 	}
-	l, err := c.dec.Open(lb[:0], c.dnonce[:], lb, nil)
+	l, err := dec.Open(lb[:0], nonce[:], lb, nil)
 	if err != nil {
 		return 0, errSSAuth
 	}
-	incNonce(c.dnonce[:])
+	incNonce(nonce[:])
 	n := int(binary.BigEndian.Uint16(l)) & ssMaxChunk
 	if n == 0 {
 		return 0, errSSAuth
@@ -213,11 +236,18 @@ func (c *ssConn) Read(p []byte) (int, error) {
 	if _, err := io.ReadFull(c.Conn, pb); err != nil {
 		return 0, err
 	}
-	plain, err := c.dec.Open(pb[:0], c.dnonce[:], pb, nil)
+	plain, err := dec.Open(pb[:0], nonce[:], pb, nil)
 	if err != nil {
 		return 0, errSSAuth
 	}
-	incNonce(c.dnonce[:])
+	incNonce(nonce[:])
+	if firstChunk {
+		if c.replay != nil && !c.replay.addIfAbsent(pendingSalt[:len(c.key)]) {
+			return 0, errSSAuth
+		}
+		c.dec = dec
+	}
+	c.dnonce = nonce
 	m := copy(p, plain)
 	c.left = plain[m:]
 	return m, nil
@@ -262,26 +292,30 @@ func (c *ssConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+func (c *ssConn) releaseBuffers() {
+	c.rmu.Lock()
+	if c.rbuf != nil {
+		c.left = nil
+		ssReadBufPool.Put(c.rbuf)
+		c.rbuf = nil
+	}
+	c.rmu.Unlock()
+
+	c.wmu.Lock()
+	if c.wbuf != nil {
+		ssWriteBufPool.Put(c.wbuf)
+		c.wbuf = nil
+	}
+	c.wmu.Unlock()
+}
+
 func (c *ssConn) Close() error {
 	c.closeOnce.Do(func() {
 		// 先关闭底层连接以立即唤醒阻塞中的 Read/Write，再加锁安全归还缓冲池，杜绝并发竞态与二次归还
 		if c.Conn != nil {
 			c.closeErr = c.Conn.Close()
 		}
-		c.rmu.Lock()
-		if c.rbuf != nil {
-			c.left = nil
-			ssReadBufPool.Put(c.rbuf)
-			c.rbuf = nil
-		}
-		c.rmu.Unlock()
-
-		c.wmu.Lock()
-		if c.wbuf != nil {
-			ssWriteBufPool.Put(c.wbuf)
-			c.wbuf = nil
-		}
-		c.wmu.Unlock()
+		c.releaseBuffers()
 	})
 	return c.closeErr
 }
@@ -347,16 +381,17 @@ func (h *ssHandler) handle(ctx context.Context, raw net.Conn) {
 	host, port, err := readAddr(sc)
 	if err != nil {
 		if errors.Is(err, errSSAuth) || errors.Is(err, errBadAddr) {
-			// 认证失败时设置空闲读超时并有界吸收最多 64KB 数据，等待对端关闭或空闲超时，消除主动断连时间指纹与带宽放大
+			// 认证失败时立即归还读写缓冲池，仅在短时窗口（<=2s）内有界吸收最多 64KB 数据，杜绝探测连接长占缓冲与槽位
+			sc.releaseBuffers()
 			if h.guard != nil {
 				h.guard.Fail(ip)
 			}
-			idleTimeout := h.lim.IdleTimeout.Duration
-			if idleTimeout <= 0 {
-				idleTimeout = 5 * time.Minute
+			drainTimeout := 2 * time.Second
+			if idle := h.lim.IdleTimeout.Duration; idle > 0 && idle < drainTimeout {
+				drainTimeout = idle
 			}
 			_ = raw.SetDeadline(time.Time{})
-			_ = raw.SetReadDeadline(time.Now().Add(idleTimeout))
+			_ = raw.SetReadDeadline(time.Now().Add(drainTimeout))
 			_, _ = io.Copy(io.Discard, io.LimitReader(raw, ssAuthFailDrainLimit))
 		}
 		return
@@ -398,8 +433,8 @@ func (h *ssHandler) handleUDPPacket(ctx context.Context, ln *net.UDPConn, pkt *s
 
 	clientIP := netIPToAddr(pkt.clientAddr.IP)
 	salt := buf[:keyLen]
-	if h.replay.seen(salt) {
-		return // 重放攻击防范
+	if h.replay != nil && h.replay.contains(salt) {
+		return // 重放攻击防范（解密前只读预检，防止伪造包刷爆驱逐合法盐值）
 	}
 
 	aead := newGCM(h.key, salt)
@@ -411,6 +446,9 @@ func (h *ssHandler) handleUDPPacket(ctx context.Context, ln *net.UDPConn, pkt *s
 			h.guard.Fail(clientIP)
 		}
 		return
+	}
+	if h.replay != nil && !h.replay.addIfAbsent(salt) {
+		return // AEAD 校验通过后原子记录盐值，拦截并发重放
 	}
 	if h.guard != nil {
 		h.guard.AuthSuccess(clientIP)

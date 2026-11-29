@@ -101,10 +101,21 @@ func (h *socks5Handler) handle(ctx context.Context, c net.Conn) {
 	}
 }
 
+func udpAddrEqual(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Port == b.Port && a.Zone == b.Zone && a.IP.Equal(b.IP)
+}
+
 func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 	if h.udpMgr == nil {
 		replySocks5(c, 0x01, "0.0.0.0", 0)
 		return
+	}
+	idle := h.lim.IdleTimeout.Duration
+	if idle <= 0 {
+		idle = 5 * time.Minute
 	}
 	// 为该客户端分配 UDP 中继套接字
 	localTCPAddr, ok := c.LocalAddr().(*net.TCPAddr)
@@ -117,7 +128,6 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 		replySocks5(c, 0x01, "0.0.0.0", 0)
 		return
 	}
-	defer udpLn.Close()
 
 	assignedPort := udpLn.LocalAddr().(*net.UDPAddr).Port
 	bindIP := localTCPAddr.IP.String()
@@ -140,7 +150,9 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 
 	var clientUDPAddr *net.UDPAddr
 	var clientMu sync.RWMutex
+	udpDone := make(chan struct{})
 
+	// 严格 LIFO 清理顺序：先关闭 udpLn 并等待 UDP 读协程完全退出，再移除最后一个 UDP 会话，杜绝退出瞬间重建会话泄漏
 	defer func() {
 		clientMu.RLock()
 		target := clientUDPAddr
@@ -149,9 +161,14 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 			h.udpMgr.RemoveSession(fmt.Sprintf("socks5:%s", target.String()))
 		}
 	}()
+	defer func() {
+		_ = udpLn.Close()
+		<-udpDone
+	}()
 
 	// 启动 UDP 读包循环
 	go func() {
+		defer close(udpDone)
 		bp := udpBufPool.Get().(*[]byte)
 		defer udpBufPool.Put(bp)
 		buf := *bp
@@ -159,7 +176,7 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 		remoteTCP, _ := c.RemoteAddr().(*net.TCPAddr)
 
 		for {
-			_ = udpLn.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+			_ = udpLn.SetReadDeadline(time.Now().Add(idle))
 			n, rAddr, err := udpLn.ReadFromUDP(buf)
 			if err != nil {
 				return
@@ -176,9 +193,16 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 				continue // 不支持分片
 			}
 
+			var oldKey string
 			clientMu.Lock()
+			if clientUDPAddr != nil && !udpAddrEqual(clientUDPAddr, rAddr) {
+				oldKey = fmt.Sprintf("socks5:%s", clientUDPAddr.String())
+			}
 			clientUDPAddr = rAddr
 			clientMu.Unlock()
+			if oldKey != "" {
+				h.udpMgr.RemoveSession(oldKey)
+			}
 
 			tHost, tPort, offset, err := parseAddrBytes(buf[3:n])
 			if err != nil {
@@ -215,7 +239,7 @@ func (h *socks5Handler) handleUDPAssociate(ctx context.Context, c net.Conn) {
 	// 维持 TCP 存活，当客户端关闭 TCP 连接时终止 UDP 中继
 	drainBuf := make([]byte, 128)
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(h.lim.IdleTimeout.Duration))
+		_ = c.SetReadDeadline(time.Now().Add(idle))
 		if _, err := c.Read(drainBuf); err != nil {
 			break
 		}

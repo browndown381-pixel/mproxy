@@ -540,9 +540,20 @@ func detectTLS13InHandshakeRecord(recBody []byte) bool {
 	return false
 }
 
+var tls13HelloRetryRequestRandom = [32]byte{
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+	0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+	0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+}
+
 func isServerHelloTLS13(body []byte) bool {
 	// LegacyVersion(2B) + Random(32B) + SessionIDLen(1B) = 35B
 	if len(body) < 38 {
+		return false
+	}
+	// RFC 8446 §4.1.3: 拒绝 HelloRetryRequest 魔数 Random，避免在第二轮握手完成前过早切换 Vision Direct 模式
+	if bytes.Equal(body[2:34], tls13HelloRetryRequestRandom[:]) {
 		return false
 	}
 	sessIDLen := int(body[34])

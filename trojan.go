@@ -113,8 +113,18 @@ func newTrojanHandler(lc ListenerConfig, out *Outbound, g *Guard, lim Limits, ud
 }
 
 func (h *trojanHandler) handle(ctx context.Context, raw net.Conn) {
+	if release, ok := acquireWSRealIP(h.guard, raw); !ok {
+		return
+	} else if release != nil {
+		defer release()
+	}
+
 	ip := addrOf(raw)
-	_ = raw.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = raw.SetDeadline(time.Now().Add(hsTimeout))
 
 	var conn net.Conn = raw
 	if h.tlsCfg != nil {
@@ -142,11 +152,15 @@ func (h *trojanHandler) handle(ctx context.Context, raw net.Conn) {
 		return
 	}
 	if _, ok := h.hashes[string(head)]; !ok {
-		h.guard.Fail(ip)
+		if h.guard != nil {
+			h.guard.Fail(ip)
+		}
 		h.doFallback(ctx, raw, conn, br)
 		return
 	}
-	h.guard.AuthSuccess(ip)
+	if h.guard != nil {
+		h.guard.AuthSuccess(ip)
+	}
 	_, _ = br.Discard(56)
 
 	var crlf [2]byte
@@ -257,8 +271,17 @@ func (h *trojanHandler) doFallback(ctx context.Context, raw net.Conn, tc net.Con
 		return
 	}
 	if h.proxyProtocol {
+		hsTimeout := h.lim.HandshakeTimeout.Duration
+		if hsTimeout <= 0 {
+			hsTimeout = 10 * time.Second
+		}
 		hdr := buildProxyProtocolV1Header(raw.RemoteAddr(), raw.LocalAddr())
-		_, _ = fb.Write(hdr)
+		_ = fb.SetWriteDeadline(time.Now().Add(hsTimeout))
+		if _, wErr := fb.Write(hdr); wErr != nil {
+			_ = fb.Close()
+			return
+		}
+		_ = fb.SetWriteDeadline(time.Time{})
 	}
 	_ = tc.SetDeadline(time.Time{})
 	relay(&bufConn{Conn: tc, r: br}, fb, clampFallbackIdleTimeout(h.lim.IdleTimeout.Duration))

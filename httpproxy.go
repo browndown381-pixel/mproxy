@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/subtle"
 	"net"
@@ -37,20 +36,26 @@ func parseProxyBasic(v string) (string, string, bool) {
 
 func (h *httpHandler) handle(ctx context.Context, c net.Conn) {
 	ip := addrOf(c)
-	_ = c.SetDeadline(time.Now().Add(h.lim.HandshakeTimeout.Duration))
-	br := bufio.NewReaderSize(c, 8192)
-	req, err := http.ReadRequest(br)
+	hsTimeout := h.lim.HandshakeTimeout.Duration
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
+	_ = c.SetDeadline(time.Now().Add(hsTimeout))
+	br := acquireReader(c)
+	defer releaseReader(br)
+
+	req, err := readBoundedHTTPRequest(br, defaultMaxHTTPHeaderBytes)
 	if err != nil {
 		return
 	}
 	if !h.authOK(req) {
 		_, _ = c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-		if strings.TrimSpace(req.Header.Get("Proxy-Authorization")) != "" {
+		if h.guard != nil && strings.TrimSpace(req.Header.Get("Proxy-Authorization")) != "" {
 			h.guard.Fail(ip)
 		}
 		return
 	}
-	if len(h.users) > 0 {
+	if len(h.users) > 0 && h.guard != nil {
 		h.guard.AuthSuccess(ip)
 	}
 
@@ -82,34 +87,75 @@ func (h *httpHandler) handle(ctx context.Context, c net.Conn) {
 		return
 	}
 
-	dctx, cancel := context.WithTimeout(ctx, h.lim.HandshakeTimeout.Duration)
+	dctx, cancel := context.WithTimeout(ctx, hsTimeout)
 	up, err := h.out.Dial(dctx, host, port)
 	cancel()
 	if err != nil {
 		httpErr(c, 502)
 		return
 	}
-	_ = c.SetDeadline(time.Time{})
-	client := &bufConn{Conn: c, r: br}
 
 	if req.Method == http.MethodConnect {
-		_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-		relay(client, up, h.lim.IdleTimeout.Duration)
+		_ = c.SetWriteDeadline(time.Now().Add(hsTimeout))
+		if _, err := c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			_ = up.Close()
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+		relay(&bufConn{Conn: c, r: br}, up, h.lim.IdleTimeout.Duration)
 		return
 	}
-	// 普通 HTTP 转发：一次性请求，Connection: close 简化状态机
+
+	// 普通 HTTP 转发：剥离所有 Proxy-* 头，以有界截止时间写入上游后半关闭写端，仅单向转发响应 up -> c（杜绝后续管线化请求泄露 Proxy-Authorization）
 	for k := range req.Header {
-		if strings.HasPrefix(k, "Proxy-") {
+		if len(k) >= 6 && strings.EqualFold(k[:6], "proxy-") {
 			req.Header.Del(k)
 		}
 	}
 	req.Header.Set("Connection", "close")
 	req.RequestURI = ""
+
+	deadline := time.Now().Add(hsTimeout)
+	_ = c.SetDeadline(deadline)
+	_ = up.SetDeadline(deadline)
 	if err := req.Write(up); err != nil {
-		up.Close()
+		_ = up.Close()
 		return
 	}
-	relay(client, up, h.lim.IdleTimeout.Duration)
+	_ = c.SetDeadline(time.Time{})
+	_ = up.SetDeadline(time.Time{})
+
+	closeWrite(up)
+	relayHTTPResponse(c, up, h.lim.IdleTimeout.Duration)
+}
+
+func relayHTTPResponse(dst, src net.Conn, idle time.Duration) {
+	defer src.Close()
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	buf := *bp
+
+	for {
+		if idle > 0 {
+			_ = src.SetReadDeadline(time.Now().Add(idle))
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if idle > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			}
+			nw, werr := dst.Write(buf[:n])
+			if nw > 0 {
+				stats.BytesDown.Add(int64(nw))
+			}
+			if werr != nil || nw != n {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
 }
 
 func httpErr(c net.Conn, code int) {

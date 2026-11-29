@@ -37,39 +37,6 @@ var (
 			return &b
 		},
 	}
-
-	// Cloudflare 官方回源 IPv4 / IPv6 网段列表，仅对可信回源节点信任真实访客 IP 头
-	wsCloudflarePrefixes = func() []netip.Prefix {
-		cidrs := []string{
-			"173.245.48.0/20",
-			"103.21.244.0/22",
-			"103.22.200.0/22",
-			"103.31.4.0/22",
-			"141.101.64.0/18",
-			"108.162.192.0/18",
-			"190.93.240.0/20",
-			"188.114.96.0/20",
-			"197.234.240.0/22",
-			"198.41.128.0/17",
-			"162.158.0.0/15",
-			"104.16.0.0/13",
-			"104.24.0.0/14",
-			"172.64.0.0/13",
-			"131.0.72.0/22",
-			"2400:cb00::/32",
-			"2606:4700::/32",
-			"2803:f800::/32",
-			"2405:b500::/32",
-			"2405:8100::/32",
-			"2a06:98c0::/29",
-			"2c0f:f248::/32",
-		}
-		out := make([]netip.Prefix, 0, len(cidrs))
-		for _, s := range cidrs {
-			out = append(out, netip.MustParsePrefix(s))
-		}
-		return out
-	}()
 )
 
 // WSConfig WebSocket 传输层配置（专用于 Cloudflare 等 CDN 反向代理中转及直连 WSS）
@@ -102,11 +69,12 @@ type wsConn struct {
 	hdrBuf       [8]byte
 	ctrlBuf      [125]byte
 
-	// 最近活跃时间戳与服务端 Ping 保活协程控制
-	lastActive atomic.Int64
-	closeOnce  sync.Once
-	closed     chan struct{}
-	pingDone   chan struct{}
+	// 最近载荷活跃时间戳（供 relay IdleTimeout 判断）与控制面心跳 Pong 时间戳（独立追踪避免服务端 Ping/Pong 永久架空 IdleTimeout）
+	lastActive   atomic.Int64
+	lastCtrlPong atomic.Int64
+	closeOnce    sync.Once
+	closed       chan struct{}
+	pingDone     chan struct{}
 }
 
 func (c *wsConn) RemoteAddr() net.Addr {
@@ -116,7 +84,7 @@ func (c *wsConn) RemoteAddr() net.Addr {
 	return c.Conn.RemoteAddr()
 }
 
-// LastActiveNano 返回最近一次收发数据或心跳的 UnixNano 时间戳，供 relay 双向空闲检测读取
+// LastActiveNano 返回最近一次载荷收发或客户端主动 Ping 的 UnixNano 时间戳，供 relay 双向空闲检测读取
 func (c *wsConn) LastActiveNano() int64 {
 	return c.lastActive.Load()
 }
@@ -168,14 +136,29 @@ func (c *wsConn) runPingLoop(interval, idleThreshold time.Duration) {
 	if c.pingDone != nil {
 		defer close(c.pingDone)
 	}
+	if interval <= 0 {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	pingSent := false
 	for {
 		select {
 		case <-c.closed:
 			return
 		case <-ticker.C:
-			if time.Since(time.Unix(0, c.lastActive.Load())) < idleThreshold {
+			latest := max(c.lastActive.Load(), c.lastCtrlPong.Load())
+			if pingSent && time.Since(time.Unix(0, latest)) >= 2*interval {
+				c.wmu.Lock()
+				cw := c.closedWrite
+				c.wmu.Unlock()
+				if !cw {
+					_ = c.Close()
+				}
+				return
+			}
+			if time.Since(time.Unix(0, latest)) < idleThreshold {
+				pingSent = false
 				continue
 			}
 			c.wmu.Lock()
@@ -188,6 +171,7 @@ func (c *wsConn) runPingLoop(interval, idleThreshold time.Duration) {
 			if err != nil {
 				return
 			}
+			pingSent = true
 		}
 	}
 }
@@ -203,7 +187,9 @@ func (c *wsConn) Read(p []byte) (int, error) {
 		if len(c.readLeft) == 0 {
 			c.readLeft = nil
 		}
-		c.lastActive.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.lastActive.Store(now)
+		c.lastCtrlPong.Store(now)
 		return n, nil
 	}
 
@@ -229,7 +215,9 @@ func (c *wsConn) Read(p []byte) (int, error) {
 					c.frameMaskPos = (pos + n) & 3
 				}
 				c.frameRemain -= int64(n)
-				c.lastActive.Store(time.Now().UnixNano())
+				now := time.Now().UnixNano()
+				c.lastActive.Store(now)
+				c.lastCtrlPong.Store(now)
 				return n, nil
 			}
 			if err != nil {
@@ -303,6 +291,7 @@ func (c *wsConn) Read(p []byte) (int, error) {
 			switch opcode {
 			case 0x08: // 关闭帧 (Close) -> 尽力回显 Close 后返回 EOF
 				c.lastActive.Store(now)
+				c.lastCtrlPong.Store(now)
 				c.wmu.Lock()
 				if !c.closedWrite {
 					c.closedWrite = true
@@ -315,8 +304,9 @@ func (c *wsConn) Read(p []byte) (int, error) {
 				c.wmu.Unlock()
 				return 0, io.EOF
 
-			case 0x09: // 心跳 Ping -> 更新活跃时间并响应 Pong (0x0A)
+			case 0x09: // 客户端主动心跳 Ping -> 更新载荷与控制面活跃时间并响应 Pong (0x0A)
 				c.lastActive.Store(now)
+				c.lastCtrlPong.Store(now)
 				c.wmu.Lock()
 				if !c.closedWrite {
 					_ = c.writeControlFrame(0x0A, ctrlPayload)
@@ -324,12 +314,11 @@ func (c *wsConn) Read(p []byte) (int, error) {
 				c.wmu.Unlock()
 				continue
 
-			case 0x0A: // 心跳 Pong -> 更新活跃时间
-				c.lastActive.Store(now)
+			case 0x0A: // 心跳 Pong -> 仅更新控制面存活时间，不覆盖载荷 lastActive 以保留 IdleTimeout 回收
+				c.lastCtrlPong.Store(now)
 				continue
 
 			default:
-				c.lastActive.Store(now)
 				continue
 			}
 		}
@@ -337,7 +326,7 @@ func (c *wsConn) Read(p []byte) (int, error) {
 		switch opcode {
 		case 0x00, 0x01, 0x02: // 分片延续帧 / 文本帧 / 二进制帧
 			if payloadLen == 0 {
-				c.lastActive.Store(time.Now().UnixNano())
+				c.lastCtrlPong.Store(time.Now().UnixNano())
 				continue
 			}
 			c.frameRemain = payloadLen
@@ -405,7 +394,9 @@ func (c *wsConn) Write(p []byte) (int, error) {
 			return written, err
 		}
 		written += n
-		c.lastActive.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.lastActive.Store(now)
+		c.lastCtrlPong.Store(now)
 	}
 	return written, nil
 }
@@ -449,9 +440,9 @@ func (c *wsConn) writeControlFrame(opcode byte, data []byte) error {
 	return err
 }
 
-// UpgradeWebSocket 读取 HTTP 请求并执行 WebSocket 协议升级
+// UpgradeWebSocket 读取有界 HTTP 请求并执行 WebSocket 协议升级
 func UpgradeWebSocket(raw net.Conn, br *bufio.Reader, cfg *WSConfig) (net.Conn, error) {
-	req, err := http.ReadRequest(br)
+	req, err := readBoundedHTTPRequest(br, defaultMaxHTTPHeaderBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read upgrade request: %w", err)
 	}
@@ -460,12 +451,13 @@ func UpgradeWebSocket(raw net.Conn, br *bufio.Reader, cfg *WSConfig) (net.Conn, 
 
 // UpgradeWebSocketWithRequest 复用已解析的 *http.Request 完成握手及 ?ed=2048 0-RTT 首包提取
 func UpgradeWebSocketWithRequest(raw net.Conn, br *bufio.Reader, req *http.Request, cfg *WSConfig) (net.Conn, error) {
-	// 1. 路径校验
+	// 1. 路径校验（严格边界匹配：/ws 仅匹配 /ws 或 /ws/...，不误放行 /ws2）
 	if cfg != nil && cfg.Path != "" {
 		reqPath := req.URL.Path
-		if !strings.HasPrefix(reqPath, cfg.Path) {
+		prefix := strings.TrimRight(cfg.Path, "/") + "/"
+		if reqPath != cfg.Path && !strings.HasPrefix(reqPath, prefix) {
 			_, _ = raw.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-			return nil, fmt.Errorf("ws path mismatch: got %q, want prefix %q", reqPath, cfg.Path)
+			return nil, fmt.Errorf("ws path mismatch: got %q, want %q", reqPath, cfg.Path)
 		}
 	}
 
@@ -590,7 +582,9 @@ func UpgradeWebSocketWithRequest(raw net.Conn, br *bufio.Reader, req *http.Reque
 		closed:     make(chan struct{}),
 		pingDone:   make(chan struct{}),
 	}
-	wc.lastActive.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	wc.lastActive.Store(now)
+	wc.lastCtrlPong.Store(now)
 	go wc.pingLoop()
 	return wc, nil
 }
@@ -626,50 +620,144 @@ func wsAddrToNetIP(rawAddr net.Addr) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func wsIsTrustedProxyPeer(rawAddr net.Addr) bool {
-	peerIP, ok := wsAddrToNetIP(rawAddr)
-	if !ok || !peerIP.IsValid() {
+func isLocalTrustedProxyIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
 		return false
 	}
-	if peerIP.IsLoopback() || peerIP.IsPrivate() || peerIP.IsLinkLocalUnicast() || peerIP.IsLinkLocalMulticast() {
-		return true
-	}
-	for _, pfx := range wsCloudflarePrefixes {
-		if pfx.Contains(peerIP) {
-			return true
-		}
-	}
-	return false
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }
 
-// extractRealClientIP 提取可信反向代理或 Cloudflare CDN 回源头中的真实访客 IP，拒绝公网直连伪造请求头
-func extractRealClientIP(rawAddr net.Addr, req *http.Request) net.IP {
-	if req == nil || !wsIsTrustedProxyPeer(rawAddr) {
+func parsePublicClientIP(s string) net.IP {
+	s = strings.TrimSpace(s)
+	if s == "" {
 		return nil
 	}
-	if cfIP := req.Header.Get("CF-Connecting-IP"); cfIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(cfIP)); ip != nil {
-			return ip
-		}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return nil
 	}
-	if xri := req.Header.Get("X-Real-IP"); xri != "" {
-		if ip := net.ParseIP(strings.TrimSpace(xri)); ip != nil {
-			return ip
-		}
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() ||
+		isCloudflareIP(addr) {
+		return nil
 	}
-	if xff := req.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		for _, part := range parts {
-			clean := strings.TrimSpace(part)
-			if ip := net.ParseIP(clean); ip != nil {
-				if nip, err := netip.ParseAddr(ip.String()); err == nil {
-					nip = nip.Unmap()
-					if !nip.IsPrivate() && !nip.IsLoopback() {
-						return ip
-					}
-				}
+	return net.IP(addr.AsSlice())
+}
+
+func extractXFFRightToLeft(values []string) net.IP {
+	for vi := len(values) - 1; vi >= 0; vi-- {
+		parts := strings.Split(values[vi], ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			clean := strings.TrimSpace(parts[i])
+			if clean == "" {
+				continue
 			}
+			addr, err := netip.ParseAddr(clean)
+			if err != nil {
+				return nil
+			}
+			addr = addr.Unmap()
+			if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() {
+				return nil
+			}
+			if isLocalTrustedProxyIP(addr) || isCloudflareIP(addr) {
+				continue
+			}
+			return net.IP(addr.AsSlice())
 		}
 	}
 	return nil
+}
+
+// extractRealClientIP 提取可信反向代理或 Cloudflare CDN 回源头中的真实访客 IP：
+//   - 仅当直连对端属于 Cloudflare 官方回源网段时信任 CF-Connecting-IP（绝不从本地/私网 Nginx 采信客户端可伪造的 CF-Connecting-IP）；
+//   - 对于本地/私网反向代理，优先检查 X-Real-IP，其次从右向左解析 X-Forwarded-For 并跳过可信代理/Cloudflare/私网跳；
+//   - 所有解析结果均严格拒绝回环、私网、未指定、组播及 Cloudflare IP，防止伪造白名单绕过。
+func extractRealClientIP(rawAddr net.Addr, req *http.Request) net.IP {
+	if req == nil {
+		return nil
+	}
+	rawIP, ok := wsAddrToNetIP(rawAddr)
+	if !ok || !rawIP.IsValid() {
+		return nil
+	}
+	if isCloudflareIP(rawIP) {
+		if cfHdr := strings.TrimSpace(req.Header.Get("CF-Connecting-IP")); cfHdr != "" {
+			return parsePublicClientIP(cfHdr)
+		}
+		return extractXFFRightToLeft(req.Header.Values("X-Forwarded-For"))
+	}
+	if isLocalTrustedProxyIP(rawIP) {
+		if ip := parsePublicClientIP(req.Header.Get("X-Real-IP")); ip != nil {
+			return ip
+		}
+		return extractXFFRightToLeft(req.Header.Values("X-Forwarded-For"))
+	}
+	return nil
+}
+
+// acquireWSRealIP 对经由 Cloudflare/Nginx WebSocket 反代还原出的真实公网客户端 IP 实施 Guard 黑名单封禁与单 IP 并发限额校验。
+// 不重复占用全局 g.sem（外层 Server.Serve 已为底层 TCP 连接持有 1 个全局名额）。
+func acquireWSRealIP(g *Guard, c net.Conn) (release func(), ok bool) {
+	if g == nil || c == nil {
+		return nil, true
+	}
+	wc, isWS := c.(*wsConn)
+	if !isWS || wc == nil || wc.remoteAddr == nil {
+		return nil, true
+	}
+	realIP := addrOf(wc)
+	if !realIP.IsValid() {
+		return nil, true
+	}
+	realIP = realIP.Unmap()
+	rawIP := addrOf(wc.Conn)
+	if rawIP.IsValid() {
+		rawIP = rawIP.Unmap()
+	}
+	if realIP == rawIP || isTrustedProxyPeer(realIP) {
+		return nil, true
+	}
+
+	g.mu.Lock()
+	now := time.Now()
+	until, isTrusted := g.trusted[realIP]
+	isTrusted = isTrusted && now.Before(until)
+	if !isTrusted {
+		if f := g.fails[realIP]; f != nil && now.Before(f.until) {
+			g.mu.Unlock()
+			stats.Banned.Add(1)
+			return nil, false
+		}
+	}
+	maxPerIP := g.lim.MaxConnsPerIP
+	if isTrusted && maxPerIP < 2048 {
+		maxPerIP = 2048
+	}
+	if g.conns[realIP] >= maxPerIP {
+		g.mu.Unlock()
+		stats.Rejected.Add(1)
+		return nil, false
+	}
+	g.conns[realIP]++
+	g.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if g.conns[realIP]--; g.conns[realIP] <= 0 {
+				delete(g.conns, realIP)
+			}
+			g.mu.Unlock()
+		})
+	}, true
 }
