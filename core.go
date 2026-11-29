@@ -297,6 +297,7 @@ type Outbound struct {
 	hasIPv6             bool
 	dnsServers          []string
 	dnsResolvers        []*net.Resolver
+	sysResolver         *net.Resolver
 	customDNSConfigured bool
 	happyDelay          time.Duration
 	blockQUICOnTCP      bool
@@ -345,7 +346,7 @@ func normalizeDNSServers(raw []string) ([]string, bool) {
 
 func udpDialTo(serverAddr string, localIP net.IP) func(ctx context.Context, network, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, _ string) (net.Conn, error) {
-		var d net.Dialer
+		d := net.Dialer{Resolver: bootDefaultResolver}
 		if localIP != nil {
 			if host, _, err := net.SplitHostPort(serverAddr); err == nil {
 				if srvIP := net.ParseIP(host); srvIP != nil && (srvIP.To4() != nil) == (localIP.To4() != nil) {
@@ -374,6 +375,7 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 		blockPrivate:        c.BlockPrivate,
 		bind:                c.Bind,
 		dnsServers:          dnsServers,
+		sysResolver:         net.DefaultResolver,
 		customDNSConfigured: customDNS,
 		happyDelay:          happyDelay,
 		blockQUICOnTCP:      c.IsBlockQUICOnTCP(),
@@ -384,6 +386,7 @@ func NewOutbound(c OutboundConfig) (*Outbound, error) {
 		Timeout:       c.DialTimeout.Duration,
 		KeepAlive:     30 * time.Second,
 		FallbackDelay: happyDelay,
+		Resolver:      bootDefaultResolver,
 	}
 	if c.Bind != "" {
 		ip, err := netip.ParseAddr(c.Bind)
@@ -548,7 +551,10 @@ func (o *Outbound) raceLookupProto(ctx context.Context, netProto, host string) (
 	}
 	ch := make(chan raceResult, total)
 
-	defResolver := net.DefaultResolver
+	defResolver := o.sysResolver
+	if defResolver == nil {
+		defResolver = bootDefaultResolver
+	}
 	go func() {
 		ips, err := defResolver.LookupIP(raceCtx, netProto, host)
 		if err != nil {
@@ -627,11 +633,15 @@ func (o *Outbound) doLookupAndCache(ctx context.Context, host string) ([]net.IP,
 		err   error
 	)
 
-	// 单元测试安全守卫：若测试显式挂载了 o.lookupIP 或替换了 net.DefaultResolver（且未配置自定义 DNSServers），严格走单解析器路径
-	if o.lookupIP != nil || (net.DefaultResolver != bootDefaultResolver && !o.customDNSConfigured) {
+	sysRes := o.sysResolver
+	if sysRes == nil {
+		sysRes = bootDefaultResolver
+	}
+	// 单元测试安全守卫：若测试显式挂载了 o.lookupIP 或注入了自定义 o.sysResolver（且未配置自定义 DNSServers），严格走单解析器路径
+	if o.lookupIP != nil || (sysRes != bootDefaultResolver && !o.customDNSConfigured) {
 		lookupFn := o.lookupIP
 		if lookupFn == nil {
-			lookupFn = net.DefaultResolver.LookupIP
+			lookupFn = sysRes.LookupIP
 		}
 		valid, err = o.lookupSingleProto(ctx, lookupFn, "ip4", host)
 		if len(valid) == 0 && o.hasIPv6 && ctx.Err() == nil {

@@ -59,11 +59,14 @@ func startEchoTLS13Server(t *testing.T) string {
 
 type dripFirstWritesConn struct {
 	net.Conn
+	mu            sync.Mutex
 	remainingDrip int
 	chunkSize     int
 }
 
 func (d *dripFirstWritesConn) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.remainingDrip <= 0 || len(p) <= d.chunkSize {
 		if d.remainingDrip > 0 {
 			d.remainingDrip -= len(p)

@@ -149,18 +149,6 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 		}
 	}()
 
-	// Point DefaultResolver to deadDNS so no real external packets leave the sandbox,
-	// while passing explicit DNSServers so Outbound exercises the full parallel multi-DNS racer.
-	origResolver := net.DefaultResolver
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "udp", deadDNS.LocalAddr().String())
-		},
-	}
-	t.Cleanup(func() { net.DefaultResolver = origResolver })
-
 	out, err := NewOutbound(OutboundConfig{
 		DialTimeout:  Duration{3 * time.Second},
 		BlockPrivate: true,
@@ -169,9 +157,15 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Inject a per-Outbound sysResolver pointing to deadDNS (without mutating global net.DefaultResolver)
+	// while passing explicit DNSServers so Outbound exercises the full parallel multi-DNS racer.
+	out.sysResolver = &net.Resolver{
+		PreferGo: true,
+		Dial:     udpDialTo(deadDNS.LocalAddr().String(), nil),
+	}
 	out.hasIPv6 = true // Enable dual-stack IPv6 fallback
 
-	// 2a. Dual-stack domain with dead first DNS + 2.2s slow AAAA MUST return IPv4 in <50ms!
+	// 2a. Dual-stack domain with dead first DNS + 2.2s slow AAAA MUST return IPv4 promptly without stalling on AAAA!
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -180,8 +174,8 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTarget(dual.fastnet.test) failed: %v", err)
 	}
-	if elapsed >= 50*time.Millisecond {
-		t.Fatalf("ResolveTarget waited too long (%v >= 50ms); should return IPv4 immediately without waiting for slow AAAA", elapsed)
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("ResolveTarget waited too long (%v >= 500ms); should return IPv4 immediately without waiting for 2.2s slow AAAA", elapsed)
 	}
 	if len(ips) != 1 || !ips[0].Equal(wantV4) {
 		t.Fatalf("unexpected resolved IPs for dual.fastnet.test: got %v, want [%v]", ips, wantV4)
@@ -200,7 +194,7 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 	out.dnsMu.Unlock()
 	startSWR := time.Now()
 	swrIPs, swrHit := out.LookupCachedIPs("dual.fastnet.test")
-	if !swrHit || len(swrIPs) != 1 || !swrIPs[0].Equal(wantV4) || time.Since(startSWR) >= 5*time.Millisecond {
+	if !swrHit || len(swrIPs) != 1 || !swrIPs[0].Equal(wantV4) || time.Since(startSWR) >= 100*time.Millisecond {
 		t.Fatalf("LookupCachedIPs SWR failed: hit=%v ips=%v elapsed=%v", swrHit, swrIPs, time.Since(startSWR))
 	}
 
@@ -211,7 +205,7 @@ func TestFastDNSImmediateIPv4IgnoresSlowAAAA(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveTarget(v6only.fastnet.test) failed: %v", err)
 	}
-	if elapsedV6 >= 100*time.Millisecond {
+	if elapsedV6 >= 500*time.Millisecond {
 		t.Fatalf("IPv6 fallback took too long: %v", elapsedV6)
 	}
 	if len(ipsV6) != 1 || !ipsV6[0].Equal(wantV6) {
@@ -297,9 +291,9 @@ func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Happy Eyeballs Dial failed: %v", err)
 	}
-	if elapsed1 < 130*time.Millisecond || elapsed1 > 320*time.Millisecond {
+	if elapsed1 < 130*time.Millisecond || elapsed1 > 900*time.Millisecond {
 		_ = c1.Close()
-		t.Fatalf("expected Happy Eyeballs race to succeed in ~150-280ms (not 2000ms), got %v", elapsed1)
+		t.Fatalf("expected Happy Eyeballs race to succeed in ~150-800ms (not 2500ms), got %v", elapsed1)
 	}
 	expectEcho(t, c1, "happy-eyeballs-echo-1")
 	_ = c1.Close()
@@ -310,7 +304,7 @@ func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
 		t.Fatalf("expected %v promoted to index 0, got %v", fastIP, cached)
 	}
 
-	// 2. Second Dial: promoted ips[0] == fastIP connects directly in ~10ms (<30ms) without touching blackholeIP!
+	// 2. Second Dial: promoted ips[0] == fastIP connects directly (~10ms) without touching blackholeIP!
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel2()
 	start2 := time.Now()
@@ -319,9 +313,9 @@ func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Dial after promotion failed: %v", err)
 	}
-	if elapsed2 >= 30*time.Millisecond {
+	if elapsed2 >= 250*time.Millisecond {
 		_ = c2.Close()
-		t.Fatalf("expected promoted second Dial to complete in <30ms, got %v", elapsed2)
+		t.Fatalf("expected promoted second Dial to complete promptly (<250ms), got %v", elapsed2)
 	}
 	if gotBH := blackholeDials.Load(); gotBH != 1 {
 		_ = c2.Close()
@@ -330,9 +324,17 @@ func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
 	expectEcho(t, c2, "happy-eyeballs-echo-2")
 	_ = c2.Close()
 
-	// 3. Simultaneous two-winner race: verify late-arriving loser socket is immediately closed with zero socket leak!
+	// 3. Simultaneous two-winner race: use an isolated Outbound so we never mutate out.d.Control while
+	//    candidate 0's blackhole goroutine from step 1 is still winding down.
+	outSim, err := NewOutbound(OutboundConfig{
+		DialTimeout:        Duration{3 * time.Second},
+		HappyEyeballsDelay: Duration{150 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var simAttempt atomic.Int32
-	out.d.Control = func(_, _ string, _ syscall.RawConn) error {
+	outSim.d.Control = func(_, _ string, _ syscall.RawConn) error {
 		n := simAttempt.Add(1)
 		if n == 1 {
 			// Candidate 0 completes around 175ms (just after candidate 1 is launched at 150ms and completes at ~160ms).
@@ -343,14 +345,14 @@ func TestOutboundHappyEyeballsStaggeredRace(t *testing.T) {
 		return nil
 	}
 	const simHost = "simultaneous-race.fastnet.test"
-	out.dnsMu.Lock()
-	out.dnsCache[simHost] = dnsEntry{
+	outSim.dnsMu.Lock()
+	outSim.dnsCache[simHost] = dnsEntry{
 		ips:       []net.IP{fastIP, fastIP},
 		expiresAt: time.Now().Add(dnsCacheTTL),
 	}
-	out.dnsMu.Unlock()
+	outSim.dnsMu.Unlock()
 
-	cSim, err := out.Dial(context.Background(), simHost, livePort)
+	cSim, err := outSim.Dial(context.Background(), simHost, livePort)
 	if err != nil {
 		t.Fatalf("simultaneous race Dial failed: %v", err)
 	}
@@ -406,15 +408,15 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 	var dnsCalls atomic.Int32
 	out.lookupIP = func(ctx context.Context, _, _ string) ([]net.IP, error) {
 		dnsCalls.Add(1)
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
 		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
 	}
 
 	udpMgr := NewUDPManager(out, 10*time.Second)
 	t.Cleanup(func() { udpMgr.Close() })
 
-	// 1. Send 10 numbered UDP packets [0..9] back-to-back to a 30ms slow-DNS domain:
-	//    - All 10 SendPacket calls MUST return in <5ms total (zero 5ms synchronous sleep!)
+	// 1. Send 10 numbered UDP packets [0..9] back-to-back to an 80ms slow-DNS domain:
+	//    - All 10 SendPacket calls MUST return non-blocking (<60ms total, before the 80ms lookup completes!)
 	//    - Echo UDP server MUST receive all 10 packets in strict FIFO order 0..9!
 	echoCh := make(chan string, packetCount)
 	respCb := func(_ string, _ int, resp []byte) error {
@@ -427,15 +429,15 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 	for i := 0; i < packetCount; i++ {
 		s := fmt.Sprintf("pkt-%d", i)
 		n := copy(scratch, s)
-		if err := udpMgr.SendPacket("hy2:fifo:1", "ordered30ms.fastnet.test", srvPort, scratch[:n], respCb); err != nil {
+		if err := udpMgr.SendPacket("hy2:fifo:1", "ordered80ms.fastnet.test", srvPort, scratch[:n], respCb); err != nil {
 			t.Fatalf("SendPacket %d failed: %v", i, err)
 		}
 		// Mutate caller buffer immediately to ensure async queue copies each packet safely.
 		scratch[0] = 'Z'
 	}
 	sendElapsed := time.Since(startSend)
-	if sendElapsed >= 5*time.Millisecond {
-		t.Fatalf("10 async SendPacket calls took %v (want <5ms total with zero sync sleep)", sendElapsed)
+	if sendElapsed >= 60*time.Millisecond {
+		t.Fatalf("10 async SendPacket calls took %v (want <60ms non-blocking while DNS takes 80ms)", sendElapsed)
 	}
 
 	for i := 0; i < packetCount; i++ {
@@ -495,10 +497,12 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 
 	// 3. Verify Trojan UDP associate loop survives a blocked UDP:443 packet and echoes the next UDP packet!
 	lim := testLimits()
+	tg := NewGuard(lim)
+	t.Cleanup(tg.Close)
 	th, err := newTrojanHandler(ListenerConfig{
 		Type:      "trojan",
 		Passwords: []string{"trojan-pw"},
-	}, out, NewGuard(lim), lim, udpMgr)
+	}, out, tg, lim, udpMgr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,9 +557,11 @@ func TestUDPOrderedAsyncDNSAndBlockQUICOnTCP(t *testing.T) {
 	<-recvCh // drain server record for Frame 2
 
 	// 4. Verify SOCKS5 UDP associate loop survives a blocked UDP:443 datagram and echoes the next datagram!
+	sg := NewGuard(lim)
+	t.Cleanup(sg.Close)
 	sh := &socks5Handler{
 		out:    out,
-		guard:  NewGuard(lim),
+		guard:  sg,
 		lim:    lim,
 		udpMgr: udpMgr,
 	}

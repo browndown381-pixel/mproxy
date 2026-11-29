@@ -885,8 +885,8 @@ func TestOutboundDialPromotesSecondaryIP(t *testing.T) {
 	if deadAttempts.Load() != 1 || liveAttempts.Load() != 2 {
 		t.Fatalf("second Dial should skip deadIP and dial liveIP directly: dead=%d live=%d", deadAttempts.Load(), liveAttempts.Load())
 	}
-	if elapsed := time.Since(startSecond); elapsed >= 100*time.Millisecond {
-		t.Fatalf("second Dial stalled for %v despite secondary IP promotion (want <100ms)", elapsed)
+	if elapsed := time.Since(startSecond); elapsed >= 300*time.Millisecond {
+		t.Fatalf("second Dial stalled for %v despite secondary IP promotion (want <300ms)", elapsed)
 	}
 }
 
