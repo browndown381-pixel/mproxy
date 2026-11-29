@@ -225,9 +225,15 @@ func (c *quicStreamConn) Close() error {
 	return c.Stream.Close()
 }
 
+func (c *quicStreamConn) HalfCloseGrace() time.Duration {
+	return 3 * time.Second
+}
+
 // handleSession 处理官方标准 Hysteria 2 协议会话
 func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, clientIP netip.Addr) {
 	defer sess.CloseWithError(0x00, "session closed")
+	sessCtx, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
 
 	// 0. 发送 HTTP/3 Control Stream 与 SETTINGS 帧 (RFC 9114 规范要求，Dynamic Table = 0)
 	go func() {
@@ -239,7 +245,7 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	// 0.1 后台消费客户端单向流 (Client Control Stream / QPACK Streams)
 	go func() {
 		for {
-			uni, err := sess.AcceptUniStream(ctx)
+			uni, err := sess.AcceptUniStream(sessCtx)
 			if err != nil {
 				return
 			}
@@ -250,7 +256,7 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	}()
 
 	// 1. 等待首条双向流完成 HTTP/3 POST /auth 握手
-	authStream, err := sess.AcceptStream(ctx)
+	authStream, err := sess.AcceptStream(sessCtx)
 	if err != nil {
 		return
 	}
@@ -281,15 +287,19 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 
 	if !authenticated {
 		// 仅当客户端显式携带了错误的 Hysteria-Auth 口令时才记为暴力破解失败；普通浏览器访问返回 HTTP/3 200 OK 伪装页
-		if hasAuth {
+		if hasAuth && h.guard != nil {
 			h.guard.Fail(clientIP)
 		}
-		writeH3Masquerade(ctx, authStream, h.masquerade)
+		writeH3Masquerade(sessCtx, authStream, h.masquerade)
 		_ = authStream.Close()
 		return
 	}
 
-	h.guard.AuthSuccess(clientIP)
+	var lastTrustRefresh atomic.Int64
+	lastTrustRefresh.Store(time.Now().UnixNano())
+	if h.guard != nil {
+		h.guard.AuthSuccess(clientIP)
+	}
 	_ = authStream.SetDeadline(time.Time{})
 
 	// 注入官方 Hysteria 2 拥塞控制引擎：仅当服务端显式配置 down_mbps > 0 且客户端指定接收带宽 > 0 时启用 Brutal，默认配置下始终使用 BBR 防止客户端单方面打爆网卡
@@ -308,16 +318,23 @@ func (h *hy2Handler) handleSession(ctx context.Context, sess quic.Connection, cl
 	_ = authStream.Close()
 
 	// 2. 启动符合官方 Hysteria 2 规范的 QUIC Datagram UDP 中继（含分片与重组）
-	sessCtx, cancelSess := context.WithCancel(ctx)
-	defer cancelSess()
 	go h.handleDatagrams(sessCtx, sess)
 
 	// 3. 循环接收客户端的 TCP 代理请求流 (0x401)，并按单会话与全局 Guard 并发预算限流
 	streamSem := make(chan struct{}, hy2SessionStreamLimit(h.lim))
 	for {
-		stream, err := sess.AcceptStream(ctx)
+		stream, err := sess.AcceptStream(sessCtx)
 		if err != nil {
 			return
+		}
+		if h.guard != nil && clientIP.IsValid() {
+			last := lastTrustRefresh.Load()
+			if time.Since(time.Unix(0, last)) > 10*time.Minute {
+				nowNano := time.Now().UnixNano()
+				if lastTrustRefresh.CompareAndSwap(last, nowNano) {
+					h.guard.AuthSuccess(clientIP)
+				}
+			}
 		}
 		if !h.acquireStreamSlot(streamSem) {
 			stats.Rejected.Add(1)

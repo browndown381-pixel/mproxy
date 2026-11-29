@@ -39,13 +39,19 @@ const (
 	cmdHeartResponse       byte = 9  // Keepalive pong
 	cmdServerSettings      byte = 10 // v2 server settings acknowledgement (e.g. "v=2")
 
-	anytlsFrameHeaderLen     = 7
-	anytlsMaxPayloadLen      = 65535
-	anytlsWriteBufSize       = anytlsMaxPayloadLen + 16
-	anytlsMaxStreamsPerSess  = 512
-	anytlsMaxStreamReadBuf   = 512 * 1024
-	anytlsEarlyShapingFrames = 6
-	anytlsEarlyShapingThresh = 900
+	anytlsFrameHeaderLen        = 7
+	anytlsMaxPayloadLen         = 65535
+	anytlsMaxWriteChunk         = 16384 - anytlsFrameHeaderLen
+	anytlsWriteBufSize          = anytlsMaxPayloadLen + 16
+	anytlsMaxStreamsPerSess     = 2048
+	anytlsMaxStreamReadBuf      = 1024 * 1024
+	anytlsMaxStreamStallWait    = 5 * time.Second
+	anytlsPostRemoteFINMaxBytes = 64 * 1024
+	anytlsPostRemoteFINMaxGrace = 2 * time.Second
+	anytlsTrustRefreshInterval  = 10 * time.Minute
+	anytlsFallbackMaxIdle       = 30 * time.Second
+	anytlsEarlyShapingFrames    = 6
+	anytlsEarlyShapingThresh    = 900
 
 	uotMagicV2     = "sp.v2.udp-over-tcp.arpa"
 	uotMagicV1     = "sp.v1.udp-over-tcp.arpa"
@@ -320,26 +326,33 @@ func (h *anytlsHandler) doFallback(ctx context.Context, c net.Conn, br *bufio.Re
 		}
 		_ = fb.SetWriteDeadline(time.Time{})
 	}
+	fbIdle := anytlsFallbackMaxIdle
+	if idleTimeout > 0 && idleTimeout < fbIdle {
+		fbIdle = idleTimeout
+	}
 	_ = c.SetDeadline(time.Time{})
-	relay(&bufConn{Conn: c, r: br}, fb, idleTimeout)
+	relay(&bufConn{Conn: c, r: br}, fb, fbIdle)
 }
 
 type anytlsSession struct {
 	h           *anytlsHandler
 	conn        net.Conn
+	clientIP    netip.Addr
 	seq         uint64
 	hsTimeout   time.Duration
 	idleTimeout time.Duration
 
-	ctx          context.Context
-	cancel       context.CancelFunc
-	done         chan struct{}
-	closeOnce    sync.Once
-	closed       atomic.Bool
-	lastActive   atomic.Int64
-	seenSettings atomic.Bool
-	peerVersion  atomic.Int32
-	earlyDataOut atomic.Int32
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	closeOnce        sync.Once
+	closed           atomic.Bool
+	lastActive       atomic.Int64
+	lastTrustRefresh atomic.Int64
+	seenSettings     atomic.Bool
+	peerVersion      atomic.Int32
+	earlyDataOut     atomic.Int32
+	pongPending      atomic.Bool
 
 	writeMu sync.Mutex
 
@@ -355,6 +368,7 @@ func newAnyTLSSession(parentCtx context.Context, h *anytlsHandler, conn net.Conn
 	s := &anytlsSession{
 		h:           h,
 		conn:        conn,
+		clientIP:    addrOf(conn),
 		seq:         udpSeq.Add(1),
 		hsTimeout:   hsTimeout,
 		idleTimeout: idleTimeout,
@@ -365,7 +379,9 @@ func newAnyTLSSession(parentCtx context.Context, h *anytlsHandler, conn net.Conn
 		streamSem:   make(chan struct{}, anytlsMaxStreamsPerSess),
 	}
 	s.peerVersion.Store(1)
-	s.touch()
+	now := time.Now().UnixNano()
+	s.lastActive.Store(now)
+	s.lastTrustRefresh.Store(now)
 	return s
 }
 
@@ -526,8 +542,14 @@ func (s *anytlsSession) serve(br *bufio.Reader) {
 					return
 				}
 			}
-			if err := s.writeControlFrame(cmdHeartResponse, streamID, nil); err != nil {
-				return
+			if s.pongPending.CompareAndSwap(false, true) {
+				sid := streamID
+				s.streamWg.Add(1)
+				go func() {
+					defer s.streamWg.Done()
+					defer s.pongPending.Store(false)
+					_ = s.writeControlFrame(cmdHeartResponse, sid, nil)
+				}()
 			}
 
 		case cmdHeartResponse:
@@ -621,6 +643,16 @@ func (s *anytlsSession) releaseStreamSlots(usedGlobalSem bool) {
 func (s *anytlsSession) openStream(streamID uint32) {
 	if s.isClosed() {
 		return
+	}
+
+	if s.h.guard != nil && s.clientIP.IsValid() {
+		last := s.lastTrustRefresh.Load()
+		if time.Since(time.Unix(0, last)) > anytlsTrustRefreshInterval {
+			nowNano := time.Now().UnixNano()
+			if s.lastTrustRefresh.CompareAndSwap(last, nowNano) {
+				s.h.guard.AuthSuccess(s.clientIP)
+			}
+		}
 	}
 
 	usedGlobalSem, ok := s.acquireStreamSlots()
@@ -998,10 +1030,12 @@ type anytlsStream struct {
 	remoteEOF   bool
 	localClosed bool
 
-	finSent       atomic.Bool
-	lastActive    atomic.Int64
-	readDeadline  atomic.Int64
-	writeDeadline atomic.Int64
+	finSent            atomic.Bool
+	remoteFINNano      atomic.Int64
+	postRemoteFINBytes atomic.Int64
+	lastActive         atomic.Int64
+	readDeadline       atomic.Int64
+	writeDeadline      atomic.Int64
 
 	dataReady    chan struct{}
 	spaceReady   chan struct{}
@@ -1033,6 +1067,10 @@ func (st *anytlsStream) LastActiveNano() int64 {
 	return st.lastActive.Load()
 }
 
+func (st *anytlsStream) HalfCloseGrace() time.Duration {
+	return 2 * time.Second
+}
+
 func (st *anytlsStream) touch() {
 	now := time.Now().UnixNano()
 	st.lastActive.Store(now)
@@ -1062,15 +1100,20 @@ func (st *anytlsStream) pushData(chunk []byte) error {
 		}
 		st.mu.Unlock()
 
-		// Backpressure: wait for stream consumer to drain buffer, stream close, or idle stall timeout
-		stallWait := st.sess.idleTimeout
-		if stallWait <= 0 {
-			stallWait = time.Minute
+		// Backpressure: cap per-stream stall wait to <=5s so a single stalled consumer never freezes s.serve(br)
+		stallWait := anytlsMaxStreamStallWait
+		if st.sess.idleTimeout > 0 && st.sess.idleTimeout < stallWait {
+			stallWait = st.sess.idleTimeout
 		}
 		timer := time.NewTimer(stallWait)
 		select {
 		case <-st.spaceReady:
-			timer.Stop()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-st.closedCh:
 			timer.Stop()
 			return nil
@@ -1078,19 +1121,28 @@ func (st *anytlsStream) pushData(chunk []byte) error {
 			timer.Stop()
 			return net.ErrClosed
 		case <-timer.C:
-			_ = st.Close()
-			return nil
+			st.mu.Lock()
+			stillFull := !st.localClosed && !st.remoteEOF && st.buffered >= anytlsMaxStreamReadBuf
+			st.mu.Unlock()
+			if stillFull {
+				_ = st.Close()
+				return nil
+			}
 		}
 	}
 }
 
 func (st *anytlsStream) markRemoteFIN() {
+	st.remoteFINNano.CompareAndSwap(0, time.Now().UnixNano())
 	st.mu.Lock()
 	st.remoteEOF = true
 	st.mu.Unlock()
 	select {
 	case st.dataReady <- struct{}{}:
 	default:
+	}
+	if st.finSent.Load() {
+		_ = st.Close()
 	}
 }
 
@@ -1223,8 +1275,15 @@ func (st *anytlsStream) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
 		chunk := p
-		if len(chunk) > anytlsMaxPayloadLen {
-			chunk = p[:anytlsMaxPayloadLen]
+		if len(chunk) > anytlsMaxWriteChunk {
+			chunk = p[:anytlsMaxWriteChunk]
+		}
+		if finNano := st.remoteFINNano.Load(); finNano != 0 {
+			if time.Since(time.Unix(0, finNano)) > anytlsPostRemoteFINMaxGrace ||
+				st.postRemoteFINBytes.Add(int64(len(chunk))) > anytlsPostRemoteFINMaxBytes {
+				_ = st.Close()
+				return total, net.ErrClosed
+			}
 		}
 		if dl != 0 && time.Now().UnixNano() >= dl {
 			return total, os.ErrDeadlineExceeded
@@ -1242,6 +1301,9 @@ func (st *anytlsStream) Write(p []byte) (int, error) {
 func (st *anytlsStream) CloseWrite() error {
 	if st.finSent.CompareAndSwap(false, true) && !st.sess.isClosed() {
 		_ = st.sess.writeControlFrame(cmdFIN, st.id, nil)
+	}
+	if st.remoteFINNano.Load() != 0 {
+		_ = st.Close()
 	}
 	return nil
 }

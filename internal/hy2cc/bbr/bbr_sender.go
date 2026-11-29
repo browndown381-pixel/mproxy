@@ -66,6 +66,9 @@ const (
 	defaultStartupFullLossCount  = 8
 	quicBbr2DefaultLossThreshold = 0.02
 	maxBbrBurstPackets           = 10
+
+	// Reorder-safe lag window before pruning obsolete packet state (tolerates Hysteria 2 Port Hopping & ECMP).
+	maxPacketReorderWindow = congestion.PacketNumber(512)
 )
 
 type bbrMode int
@@ -333,7 +336,11 @@ func (b *bbrSender) OnPacketSent(
 	b.pacer.SentPacket(sentTime, bytes)
 
 	b.lastSentPacket = packetNumber
-	b.bytesInFlight = bytesInFlight
+	if isRetransmittable {
+		b.bytesInFlight = bytesInFlight + bytes
+	} else {
+		b.bytesInFlight = bytesInFlight
+	}
 
 	if bytesInFlight == 0 {
 		b.exitingQuiescence = true
@@ -430,6 +437,9 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	for _, p := range lostPackets {
 		b.bytesInFlight -= p.BytesLost
 	}
+	if b.bytesInFlight < 0 {
+		b.bytesInFlight = 0
+	}
 
 	if len(ackedPackets) != 0 {
 		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
@@ -491,18 +501,13 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
 	// Cleanup internal state.
-	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-	// The "least unacked" should actually be FirstOutstanding, but since we are not passing
-	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
-	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
-	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	if len(ackedPackets) != 0 || len(lostPackets) != 0 {
-		var leastUnacked congestion.PacketNumber
-		if len(ackedPackets) != 0 {
-			leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-		} else if len(lostPackets) != 0 {
-			leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
-		}
+	// Prune obsolete packets using a reorder-safe lag window so Hysteria 2 Port Hopping
+	// and ECMP/Wi-Fi/mobile packet reordering never wipe out in-flight packet state before ACKs arrive.
+	if len(ackedPackets) > 0 && ackedPackets[0].PacketNumber > maxPacketReorderWindow {
+		leastUnacked := ackedPackets[0].PacketNumber - maxPacketReorderWindow
+		b.sampler.RemoveObsoletePackets(leastUnacked)
+	} else if len(lostPackets) > 0 && lostPackets[0].PacketNumber > maxPacketReorderWindow {
+		leastUnacked := lostPackets[0].PacketNumber - maxPacketReorderWindow
 		b.sampler.RemoveObsoletePackets(leastUnacked)
 	}
 
@@ -558,6 +563,16 @@ func (b *bbrSender) bandwidthEstimate() Bandwidth {
 // BandwidthEstimate returns the current bottleneck bandwidth estimate in bits per second.
 func (b *bbrSender) BandwidthEstimate() Bandwidth {
 	return b.bandwidthEstimate()
+}
+
+// TotalBytesAcked returns the total number of bytes acknowledged by the bandwidth sampler.
+func (b *bbrSender) TotalBytesAcked() congestion.ByteCount {
+	return b.sampler.TotalBytesAcked()
+}
+
+// BytesInFlight returns the tracked number of bytes currently in flight.
+func (b *bbrSender) BytesInFlight() congestion.ByteCount {
+	return b.bytesInFlight
 }
 
 // BandwidthForPacer returns the current pacing rate in bytes per second fed to the pacer.

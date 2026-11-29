@@ -364,6 +364,9 @@ func (c *wsConn) Write(p []byte) (int, error) {
 
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.closedWrite {
+		return 0, errClosedWS
+	}
 
 	bp := wsWritePool.Get().(*[]byte)
 	defer wsWritePool.Put(bp)

@@ -948,3 +948,556 @@ func TestSubExportAnyTLSAndVision(t *testing.T) {
 		t.Fatalf("expected flow=xtls-rprx-vision on sing-box vless-reality-2, got %+v", sbVLESSReality)
 	}
 }
+
+func TestAnyTLSClientFINAbortsStreamingDownloadAndPreservesSmallHalfClose(t *testing.T) {
+	// 1. Upstream streaming server trying to push 16 MiB continuously; records exact abort time & bytes written.
+	var upstreamBytesWritten atomic.Int64
+	upstreamAborted := make(chan struct{})
+	var abortOnce sync.Once
+
+	streamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = streamLn.Close() })
+	go func() {
+		c, aErr := streamLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		defer abortOnce.Do(func() { close(upstreamAborted) })
+		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		chunk := bytes.Repeat([]byte("V"), 32*1024)
+		for i := 0; i < 512; i++ { // 16 MiB total if not aborted
+			n, wErr := c.Write(chunk)
+			if n > 0 {
+				upstreamBytesWritten.Add(int64(n))
+			}
+			if wErr != nil {
+				return
+			}
+		}
+	}()
+
+	// 2. Small HTTP-style half-close server: waits for client EOF before sending 32 KiB response (< 64 KiB cap).
+	wantHalfCloseResp := bytes.Repeat([]byte("H"), 32*1024)
+	halfCloseLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = halfCloseLn.Close() })
+	go func() {
+		c, aErr := halfCloseLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		reqBytes, rErr := io.ReadAll(c)
+		if rErr != nil || !strings.HasPrefix(string(reqBytes), "GET /small") {
+			return
+		}
+		_, _ = c.Write(wantHalfCloseResp)
+	}()
+
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	ah, err := newAnyTLSHandler(ListenerConfig{
+		Type:     "anytls",
+		Password: "fin-abort-secret",
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, ah.handle, lim)
+
+	conn, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+
+	var writeMu sync.Mutex
+	if err := writeAnyTLSHandshake(conn, "fin-abort-secret", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdSettings, 0, []byte("v=2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readAnyTLSFrame(conn); err != nil || f.cmd != cmdServerSettings {
+		t.Fatalf("expected cmdServerSettings, got %+v err=%v", f, err)
+	}
+
+	stream1PSH := make(chan int, 1)
+	stream2SynAck := make(chan []byte, 1)
+	var stream2Data bytes.Buffer
+	var stream2Mu sync.Mutex
+	stream2FIN := make(chan struct{})
+	var stream2FINOnce sync.Once
+	var maxFrameLenSeen atomic.Int32
+
+	go func() {
+		br := bufio.NewReaderSize(conn, 65536)
+		for {
+			f, rErr := readAnyTLSFrame(br)
+			if rErr != nil {
+				return
+			}
+			if f.cmd == cmdPSH {
+				for {
+					cur := maxFrameLenSeen.Load()
+					if int32(len(f.data)) <= cur || maxFrameLenSeen.CompareAndSwap(cur, int32(len(f.data))) {
+						break
+					}
+				}
+			}
+			switch {
+			case f.streamID == 1 && f.cmd == cmdPSH:
+				select {
+				case stream1PSH <- len(f.data):
+				default:
+				}
+			case f.streamID == 2 && f.cmd == cmdSYNACK:
+				select {
+				case stream2SynAck <- f.data:
+				default:
+				}
+			case f.streamID == 2 && f.cmd == cmdPSH:
+				stream2Mu.Lock()
+				stream2Data.Write(f.data)
+				stream2Mu.Unlock()
+			case f.streamID == 2 && f.cmd == cmdFIN:
+				stream2FINOnce.Do(func() { close(stream2FIN) })
+			}
+		}
+	}()
+
+	// Open stream 1 to 16 MiB streaming server
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdSYN, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdPSH, 1, addrBytes(t, streamLn.Addr().String())); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-stream1PSH:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first streaming cmdPSH on stream 1")
+	}
+
+	// Client cancels tab -> sends cmdFIN on stream 1; upstream MUST abort within <400ms instead of streaming 16 MiB!
+	finSentAt := time.Now()
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdFIN, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-upstreamAborted:
+		elapsed := time.Since(finSentAt)
+		if elapsed >= 400*time.Millisecond {
+			t.Fatalf("expected upstream streaming download to abort within <400ms after client cmdFIN, took %v", elapsed)
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatalf("upstream streaming download did not abort within 400ms after client cmdFIN (wrote %d bytes)", upstreamBytesWritten.Load())
+	}
+
+	if gotMax := maxFrameLenSeen.Load(); gotMax <= 0 || gotMax > anytlsMaxWriteChunk {
+		t.Fatalf("expected outbound cmdPSH frames chunked to <= %d bytes, got max=%d", anytlsMaxWriteChunk, gotMax)
+	}
+
+	// Verify small (<64 KiB) HTTP half-close on stream 2 over the same session still succeeds 100%!
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdSYN, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	req2 := append(addrBytes(t, halfCloseLn.Addr().String()), []byte("GET /small HTTP/1.0\r\n\r\n")...)
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdPSH, 2, req2); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdFIN, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ack := <-stream2SynAck:
+		if len(ack) != 0 {
+			t.Fatalf("expected empty SYNACK on stream 2, got %q", ack)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 2 SYNACK")
+	}
+
+	select {
+	case <-stream2FIN:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream 2 server cmdFIN after small half-close response")
+	}
+
+	stream2Mu.Lock()
+	gotResp := append([]byte(nil), stream2Data.Bytes()...)
+	stream2Mu.Unlock()
+	if !bytes.Equal(gotResp, wantHalfCloseResp) {
+		t.Fatalf("small half-close response mismatch: got %d bytes, want %d bytes", len(gotResp), len(wantHalfCloseResp))
+	}
+}
+
+func TestAnyTLSStreamSlotRecyclingAndLongevityGuards(t *testing.T) {
+	// Upstream server immediately writes a short greeting and closes (upstream-initiated close).
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = upLn.Close() })
+	go func() {
+		for {
+			c, aErr := upLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("ok-upstream-bye"))
+			}(c)
+		}
+	}()
+
+	// Tight global Guard cap (6 slots total: 1 outer session + at most 5 extra concurrent streams)
+	// Opening 48 streams across batches MUST recycle streamSem & Guard.sem cleanly with zero slot leaks!
+	lim := testLimits()
+	lim.MaxConns = 6
+	lim.MaxConnsPerIP = 6
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	ah, err := newAnyTLSHandler(ListenerConfig{
+		Type:     "anytls",
+		Password: "slot-recycle-pw",
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cClient, cServer := net.Pipe()
+	defer cClient.Close()
+	wrappedServer := &fakeRemoteAddrConn{
+		Conn:  cServer,
+		raddr: &net.TCPAddr{IP: net.ParseIP("203.0.113.77"), Port: 44001},
+	}
+	clientIP := addrOf(wrappedServer)
+	if !guard.Acquire(clientIP) {
+		t.Fatal("initial Guard.Acquire failed")
+	}
+	sessDone := make(chan struct{})
+	go func() {
+		defer close(sessDone)
+		defer guard.Release(clientIP)
+		defer wrappedServer.Close()
+		ah.handle(context.Background(), wrappedServer)
+	}()
+
+	_ = cClient.SetDeadline(time.Now().Add(8 * time.Second))
+	var writeMu sync.Mutex
+	if err := writeAnyTLSHandshake(cClient, "slot-recycle-pw", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(cClient, &writeMu, cmdSettings, 0, []byte("v=2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readAnyTLSFrame(cClient); err != nil || f.cmd != cmdServerSettings {
+		t.Fatalf("expected cmdServerSettings, got %+v err=%v", f, err)
+	}
+
+	type finTracker struct {
+		synErr chan []byte
+		finCh  chan struct{}
+		once   sync.Once
+	}
+	const totalStreams = 48
+	const batchSize = 4
+	trackers := make(map[uint32]*finTracker, totalStreams)
+	for sid := uint32(1); sid <= totalStreams; sid++ {
+		trackers[sid] = &finTracker{
+			synErr: make(chan []byte, 1),
+			finCh:  make(chan struct{}),
+		}
+	}
+
+	go func() {
+		br := bufio.NewReaderSize(cClient, 65536)
+		for {
+			f, rErr := readAnyTLSFrame(br)
+			if rErr != nil {
+				return
+			}
+			tr := trackers[f.streamID]
+			if tr == nil {
+				continue
+			}
+			switch f.cmd {
+			case cmdSYNACK:
+				select {
+				case tr.synErr <- f.data:
+				default:
+				}
+			case cmdFIN:
+				tr.once.Do(func() { close(tr.finCh) })
+			}
+		}
+	}()
+
+	target := addrBytes(t, upLn.Addr().String())
+	for base := 1; base <= totalStreams; base += batchSize {
+		for offset := 0; offset < batchSize; offset++ {
+			sid := uint32(base + offset)
+			if err := writeAnyTLSFrame(cClient, &writeMu, cmdSYN, sid, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeAnyTLSFrame(cClient, &writeMu, cmdPSH, sid, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for offset := 0; offset < batchSize; offset++ {
+			sid := uint32(base + offset)
+			tr := trackers[sid]
+			select {
+			case synAck := <-tr.synErr:
+				if len(synAck) != 0 {
+					t.Fatalf("stream %d rejected (slot leak!): %q", sid, synAck)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("stream %d timed out waiting for SYNACK", sid)
+			}
+			select {
+			case <-tr.finCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("stream %d timed out waiting for upstream cmdFIN", sid)
+			}
+			// Client echoes cmdFIN on Stream.Close() -> server must release slots immediately!
+			if err := writeAnyTLSFrame(cClient, &writeMu, cmdFIN, sid, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Wait briefly for Guard.sem to return to 1 (only the outer AnyTLS connection itself)
+		recycleDeadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(recycleDeadline) && len(guard.sem) > 1 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if gotSem := len(guard.sem); gotSem != 1 {
+			t.Fatalf("after batch starting at %d, expected len(guard.sem)==1, got %d", base, gotSem)
+		}
+	}
+
+	_ = cClient.Close()
+	<-sessDone
+	if gotSem := len(guard.sem); gotSem != 0 {
+		t.Fatalf("expected len(guard.sem)==0 after session exit, got %d", gotSem)
+	}
+
+	// Verify HalfCloseGrace() contracts, stream/buffer caps, trust refresh, pushData stall isolation, & wsConn post-close Write rejection
+	if anytlsMaxStreamsPerSess != 2048 || anytlsMaxStreamReadBuf != 1024*1024 {
+		t.Fatalf("unexpected AnyTLS constants: maxStreams=%d maxReadBuf=%d", anytlsMaxStreamsPerSess, anytlsMaxStreamReadBuf)
+	}
+	pA, pB := net.Pipe()
+	defer pA.Close()
+	defer pB.Close()
+	go func() { _, _ = io.Copy(io.Discard, pB) }()
+
+	dummySess := newAnyTLSSession(context.Background(), ah, pA, time.Second, 80*time.Millisecond)
+	defer dummySess.shutdown()
+	dummySt := newAnyTLSStream(dummySess, 99, false)
+	if got := dummySt.HalfCloseGrace(); got != 2*time.Second {
+		t.Fatalf("expected anytlsStream.HalfCloseGrace()==2s, got %v", got)
+	}
+
+	// Verify openStream refreshes Guard.AuthSuccess when lastTrustRefresh > 10m
+	trustIP := netip.MustParseAddr("203.0.113.88")
+	dummySess.clientIP = trustIP
+	dummySess.lastTrustRefresh.Store(time.Now().Add(-11 * time.Minute).UnixNano())
+	dummySess.openStream(101)
+	guard.mu.Lock()
+	_, trustedRefreshed := guard.trusted[trustIP]
+	guard.mu.Unlock()
+	if !trustedRefreshed {
+		t.Fatal("expected openStream after >10m to refresh Guard.AuthSuccess(clientIP)")
+	}
+	if st101 := dummySess.getStream(101); st101 != nil {
+		_ = st101.Close()
+	}
+
+	// Verify pushData stall closes ONLY the stalled stream (returns nil) without killing the session
+	usedGlob, slotOK := dummySess.acquireStreamSlots()
+	if !slotOK {
+		t.Fatal("acquireStreamSlots failed for stallSt")
+	}
+	stallSt := newAnyTLSStream(dummySess, 102, usedGlob)
+	if err := stallSt.pushData(make([]byte, anytlsMaxStreamReadBuf)); err != nil {
+		t.Fatalf("initial 1MiB pushData failed: %v", err)
+	}
+	stallStart := time.Now()
+	if err := stallSt.pushData([]byte("backpressure-overflow")); err != nil {
+		t.Fatalf("expected stalled pushData to return nil so s.serve continues, got %v", err)
+	}
+	if stallElapsed := time.Since(stallStart); stallElapsed >= 500*time.Millisecond {
+		t.Fatalf("stalled pushData took %v (expected ~80ms capped stallWait)", stallElapsed)
+	}
+	if dummySess.isClosed() {
+		t.Fatal("single-stream pushData backpressure wrongly closed the entire AnyTLS session")
+	}
+	dummySess.streamWg.Wait()
+
+	var qsc quicStreamConn
+	if got := qsc.HalfCloseGrace(); got != 3*time.Second {
+		t.Fatalf("expected quicStreamConn.HalfCloseGrace()==3s, got %v", got)
+	}
+
+	w1, w2 := net.Pipe()
+	defer w1.Close()
+	defer w2.Close()
+	go func() { _, _ = io.Copy(io.Discard, w2) }()
+	wc := &wsConn{Conn: w1, r: bufio.NewReader(w1), closed: make(chan struct{}), pingDone: make(chan struct{})}
+	_ = wc.CloseWrite()
+	if n, wErr := wc.Write([]byte("post-close-payload")); n != 0 || wErr != errClosedWS {
+		t.Fatalf("expected wsConn.Write after CloseWrite to return (0, errClosedWS), got (%d, %v)", n, wErr)
+	}
+}
+
+func TestAnyTLSHeartResponseNonBlockingUnderConcurrentStreamWrites(t *testing.T) {
+	// Upstream streams 2 MiB per stream across 4 concurrent streams so s.writeMu sees heavy 16KB frame traffic.
+	streamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = streamLn.Close() })
+	go func() {
+		chunk := bytes.Repeat([]byte("S"), 32*1024)
+		for {
+			c, aErr := streamLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				for i := 0; i < 64; i++ { // 2 MiB per stream
+					if _, wErr := conn.Write(chunk); wErr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	lim := testLimits()
+	out := newOut(t)
+	guard := NewGuard(lim)
+	t.Cleanup(func() { guard.Close() })
+
+	ah, err := newAnyTLSHandler(ListenerConfig{
+		Type:     "anytls",
+		Password: "heartbeat-under-load",
+	}, out, guard, lim, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, ah.handle, lim)
+
+	conn, err := net.DialTimeout("tcp", srv, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+
+	var writeMu sync.Mutex
+	if err := writeAnyTLSHandshake(conn, "heartbeat-under-load", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAnyTLSFrame(conn, &writeMu, cmdSettings, 0, []byte("v=2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readAnyTLSFrame(conn); err != nil || f.cmd != cmdServerSettings {
+		t.Fatalf("expected cmdServerSettings, got %+v err=%v", f, err)
+	}
+
+	const numLoadStreams = 4
+	firstDataSeen := make(chan struct{}, numLoadStreams)
+	heartRespCh := make(chan uint32, 16)
+	allDone := make(chan struct{})
+	var finCount atomic.Int32
+
+	go func() {
+		br := bufio.NewReaderSize(conn, 65536)
+		seenStream := make(map[uint32]bool)
+		for {
+			f, rErr := readAnyTLSFrame(br)
+			if rErr != nil {
+				return
+			}
+			switch f.cmd {
+			case cmdPSH:
+				if len(f.data) > anytlsMaxWriteChunk {
+					t.Errorf("cmdPSH frame %d bytes exceeded anytlsMaxWriteChunk %d", len(f.data), anytlsMaxWriteChunk)
+				}
+				if !seenStream[f.streamID] {
+					seenStream[f.streamID] = true
+					firstDataSeen <- struct{}{}
+				}
+			case cmdHeartResponse:
+				heartRespCh <- f.streamID
+			case cmdFIN:
+				if finCount.Add(1) == numLoadStreams {
+					close(allDone)
+				}
+			}
+		}
+	}()
+
+	target := addrBytes(t, streamLn.Addr().String())
+	for sid := uint32(1); sid <= numLoadStreams; sid++ {
+		if err := writeAnyTLSFrame(conn, &writeMu, cmdSYN, sid, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAnyTLSFrame(conn, &writeMu, cmdPSH, sid, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wait until active cmdPSH frames are flowing on the streams
+	select {
+	case <-firstDataSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stream load to start")
+	}
+
+	// Issue 5 sequential heartbeats under active concurrent stream writes and assert fast pong response
+	for i := 0; i < 5; i++ {
+		wantID := uint32(9000 + i)
+		start := time.Now()
+		if err := writeAnyTLSFrame(conn, &writeMu, cmdHeartRequest, wantID, nil); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case gotID := <-heartRespCh:
+			if gotID != wantID {
+				t.Fatalf("heartbeat %d streamID mismatch: got %d, want %d", i, gotID, wantID)
+			}
+			if rtt := time.Since(start); rtt >= 400*time.Millisecond {
+				t.Fatalf("heartbeat %d took %v under concurrent stream writes (want <400ms)", i, rtt)
+			}
+		case <-time.After(400 * time.Millisecond):
+			t.Fatalf("heartbeat %d timed out waiting for cmdHeartResponse under concurrent stream writes", i)
+		}
+	}
+
+	select {
+	case <-allDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for load streams to complete")
+	}
+}

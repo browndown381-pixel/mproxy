@@ -156,8 +156,8 @@ func TestUDPManagerSessionCapEvictionAndRemoveByPrefix(t *testing.T) {
 	dnsSess := udpMgr.sessions["dns:test:1"]
 	quicSess := udpMgr.sessions["quic:test:1"]
 	udpMgr.mu.RUnlock()
-	if got := udpMgr.sessionTTL(dnsSess); got != 12*time.Second {
-		t.Fatalf("expected DNS session TTL 12s, got %v", got)
+	if got := udpMgr.sessionTTL(dnsSess); got != udpDNSMaxTTL {
+		t.Fatalf("expected DNS session TTL %v, got %v", udpDNSMaxTTL, got)
 	}
 	if got := udpMgr.sessionTTL(quicSess); got != 60*time.Second {
 		t.Fatalf("expected non-DNS session TTL 60s, got %v", got)
@@ -945,5 +945,134 @@ func TestUDPManagerSurvivesTransientHandlerErrorsAndExitsOnPermanent(t *testing.
 				t.Fatalf("expected handler called once before permanent exit, got %d", calls.Load())
 			}
 		})
+	}
+}
+
+func TestBBRPortHoppingOutOfOrderAckPreservesBandwidthAndBytesAcked(t *testing.T) {
+	fc := &fakeBBRClock{now: time.Unix(1_700_000_000, 0)}
+	const pktSize = congestion.ByteCount(1250)
+	sender := bbr.NewBbrSender(fc, pktSize)
+	rtt := 40 * time.Millisecond
+	sender.SetRTTStatsProvider(mockRTTStats{minRTT: rtt, smoothedRTT: rtt})
+
+	// 1. Verify OnPacketSent tracks post-send bytesInFlight (bytesInFlight + bytes for retransmittable packets)
+	// and OnCongestionEventEx clamps negative underflow to 0 so PROBE_RTT can never get stuck.
+	sender.OnPacketSent(fc.now, 0, 1, pktSize, true)
+	if got := sender.BytesInFlight(); got != pktSize {
+		t.Fatalf("expected BytesInFlight=%d after first retransmittable packet, got %d", pktSize, got)
+	}
+	sender.OnPacketSent(fc.now, pktSize, 2, 64, false)
+	if got := sender.BytesInFlight(); got != pktSize {
+		t.Fatalf("expected non-retransmittable packet not to inflate BytesInFlight, got %d", got)
+	}
+	// Pass priorInFlight=0 while ACKing pktSize to verify < 0 clamp to 0
+	fc.now = fc.now.Add(rtt)
+	sender.OnCongestionEventEx(0, fc.now, []congestion.AckedPacketInfo{
+		{PacketNumber: 1, BytesAcked: pktSize},
+	}, nil)
+	if got := sender.BytesInFlight(); got != 0 {
+		t.Fatalf("expected BytesInFlight clamped to 0 on underflow, got %d", got)
+	}
+
+	// 2. Drive >600 packets on a 10 MB/s (80 Mbps) link so packet numbers exceed maxPacketReorderWindow (512),
+	// then simulate 12 rounds of 64-packet out-of-order ACKs caused by Hysteria 2 Port Hopping (20000-50000).
+	const spacing = 125 * time.Microsecond // 1250B / 125us = 10,000,000 B/s (80 Mbps)
+	var (
+		nextPN    congestion.PacketNumber = 3
+		inFlight  congestion.ByteCount
+		sentCount congestion.ByteCount = 1 // packet #1 already sent & acked above
+	)
+
+	// Warmup 600 sequential packets in 10-packet flights so PN > 512 and BBR establishes baseline bandwidth.
+	for batch := 0; batch < 10; batch++ {
+		const flight = 60
+		batchPNs := make([]congestion.PacketNumber, 0, flight)
+		for i := 0; i < flight; i++ {
+			pn := nextPN
+			nextPN++
+			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
+			inFlight += pktSize
+			sentCount++
+			batchPNs = append(batchPNs, pn)
+			fc.now = fc.now.Add(spacing)
+		}
+		fc.now = fc.now.Add(rtt)
+		for _, pn := range batchPNs {
+			prior := inFlight
+			inFlight -= pktSize
+			sender.OnCongestionEventEx(prior, fc.now, []congestion.AckedPacketInfo{
+				{PacketNumber: pn, BytesAcked: pktSize},
+			}, nil)
+			fc.now = fc.now.Add(spacing)
+		}
+	}
+
+	wantWarmupAcked := sentCount * pktSize
+	if got := sender.TotalBytesAcked(); got != wantWarmupAcked {
+		t.Fatalf("warmup TotalBytesAcked mismatch: got %d, want %d", got, wantWarmupAcked)
+	}
+	baselineBW := sender.BandwidthEstimate()
+	if baselineBW <= 0 {
+		t.Fatalf("expected positive baseline BandwidthEstimate, got %d", baselineBW)
+	}
+
+	// 3. Simulate 12 rounds of 64-packet Port-Hopping reordering (enough rounds to completely age out
+	// warmup samples from BBR's 10-RTT maxBandwidth WindowedFilter!):
+	// In each round, 65 packets [base .. base+64] are sent in flight; packet base+64 arrives FIRST on the
+	// hopped UDP port, followed 1ms later by the 64 earlier packets [base .. base+63]!
+	// Under the old `leastUnacked = lastAcked - 2` bug, ACKing base+64 wiped out [base .. base+61] from
+	// connectionStateMap, losing 62/65 packets of TotalBytesAcked and collapsing BandwidthEstimate!
+	for hopRound := 0; hopRound < 12; hopRound++ {
+		const burst = 65 // 64 earlier packets + 1 fast hopped packet
+		pns := make([]congestion.PacketNumber, burst)
+		for i := 0; i < burst; i++ {
+			pn := nextPN
+			nextPN++
+			pns[i] = pn
+			sender.OnPacketSent(fc.now, inFlight, pn, pktSize, true)
+			inFlight += pktSize
+			sentCount++
+			fc.now = fc.now.Add(spacing)
+		}
+
+		// Fast hopped packet (pns[64], 64 packets ahead of pns[0]!) arrives first
+		fc.now = fc.now.Add(rtt)
+		prior := inFlight
+		inFlight -= pktSize
+		sender.OnCongestionEventEx(prior, fc.now, []congestion.AckedPacketInfo{
+			{PacketNumber: pns[burst-1], BytesAcked: pktSize},
+		}, nil)
+
+		// The 64 reordered in-flight packets [pns[0] .. pns[63]] arrive over the next 64*spacing
+		fc.now = fc.now.Add(time.Millisecond)
+		for i := 0; i < burst-1; i += 8 {
+			acked := make([]congestion.AckedPacketInfo, 0, 8)
+			priorBatch := inFlight
+			for j := i; j < i+8 && j < burst-1; j++ {
+				acked = append(acked, congestion.AckedPacketInfo{
+					PacketNumber: pns[j],
+					BytesAcked:   pktSize,
+				})
+				inFlight -= pktSize
+			}
+			fc.now = fc.now.Add(8 * spacing)
+			sender.OnCongestionEventEx(priorBatch, fc.now, acked, nil)
+		}
+	}
+
+	wantTotalAcked := sentCount * pktSize
+	if got := sender.TotalBytesAcked(); got != wantTotalAcked {
+		t.Fatalf("64-packet out-of-order Port Hopping dropped ACKed bytes: got TotalBytesAcked=%d, want %d (lost %d bytes)",
+			got, wantTotalAcked, wantTotalAcked-got)
+	}
+
+	postHopBW := sender.BandwidthEstimate()
+	minHealthyBW := bbr.Bandwidth(float64(baselineBW) * 0.70)
+	if postHopBW < minHealthyBW {
+		t.Fatalf("BBR BandwidthEstimate collapsed under 64-packet Port Hopping reordering: postHopBW=%d < 70%% of baselineBW=%d",
+			postHopBW, baselineBW)
+	}
+	if cwnd := sender.GetCongestionWindow(); cwnd < 32*pktSize {
+		t.Fatalf("expected healthy BBR congestion window >= %d after Port Hopping rounds, got %d", 32*pktSize, cwnd)
 	}
 }
